@@ -282,6 +282,13 @@ ARB_ENV="$(kv "$CONF" ARB_ENV)"
 TOKEN="$( [ -n "$ARB_ENV" ] && kv "$ARB_ENV" GH_STATUS_TOKEN )"
 if [ -n "$TOKEN" ] && [ $((NOW - LAST)) -ge $((REPORT_EVERY_MIN * 60)) ]; then
     build_report
+    # Live (real money) summary on top, when a live folder exists. Read-only:
+    # it reads the live trade log/ledger and the wallet's public balances.
+    if ls paper-out/live*/live_trades.jsonl >/dev/null 2>&1 && [ -f deploy/live-summary.py ]; then
+      LR="$(timeout 60 python3 -I deploy/live-summary.py 2>&1 | head -60)"
+      REPORT="=== LIVE (real money) ==="$'\n'"$LR"$'\n\n'"=== PAPER ==="$'\n'"$REPORT"
+      if [ -f live.pid ] && kill -0 "$(cat live.pid)" 2>/dev/null; then RUNNING_NOW="$RUNNING_NOW | LIVE trading running"; fi
+    fi
     REMOTE="$(kv "$CONF" REMOTE_REPORT)"; [ -n "$REMOTE" ] || REMOTE="$(kv "$RUN" SNIPER_REMOTE_REPORT)"
     if [ -n "$REMOTE" ]; then
       RR="$(curl -s -m 5 "$REMOTE" 2>/dev/null | head -60)"
@@ -304,7 +311,7 @@ def api(method, path, body=None):
     with urllib.request.urlopen(req, timeout=20) as r:
         return json.loads(r.read() or b"null")
 title = "\U0001F3AF Sniper paper status (auto-updated every 15 min)"
-body = ("## Sniper:%s\n_Updated %s UTC. Paper only: no keys, no transactions._\n\n"
+body = ("## Sniper:%s\n_Updated %s UTC. Read-only report: it holds no keys and sends no transactions._\n\n"
         "### Scoreboard\n```\n%s\n```\n### Last log lines\n```\n%s\n```\n"
         "### Settings (deploy/run.env)\n```\n%s\n```\n### Build\n```\n%s\n```\n") % (
     os.environ["RUNNING_NOW"],
