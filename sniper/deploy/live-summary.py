@@ -105,6 +105,16 @@ def main():
     pid = open("live.pid").read().strip() if os.path.exists("live.pid") else ""
     running = bool(pid) and os.path.exists(f"/proc/{pid}")
     print(f"LIVE: {'RUNNING' if running else 'NOT RUNNING'} ({out})")
+    # Current live settings: the newest "LIVE MODE ON" line and the last
+    # GitHub-applied change (sniper-cron.sh 1b), if any.
+    if os.path.exists("live.log"):
+        mode = [l for l in open("live.log", errors="replace").readlines()[-30000:] if l.startswith("LIVE MODE ON")]
+        if mode:
+            print("settings: " + mode[-1].split("|")[1].strip() + " | " + mode[-1].split("|")[2].strip())
+    if os.path.exists("live-apply.log"):
+        tail = [l.strip() for l in open("live-apply.log", errors="replace").readlines()[-3:] if l.strip()]
+        if tail:
+            print("last GitHub-applied restart: " + tail[-1][:150])
     try:
         led = json.load(open(os.path.join(out, "live-ledger.json")))
         print(f"today (daily-cap view, UTC day): {money(led.get('realized_usd', 0.0))} over {led.get('trades', 0)} trades")
