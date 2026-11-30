@@ -57,6 +57,34 @@ if [ "$(git rev-parse HEAD)" != "$(git rev-parse origin/sniper-bin 2>/dev/null |
 fi
 chmod +x sniper 2>/dev/null || true
 
+# --- 1b. Live control from GitHub ---------------------------------------------
+# Owner-approved live settings in run.env:
+#   SNIPER_LIVE_APPLY=<any new label>   change it to apply the settings below
+#   SNIPER_LIVE_TRADE_USD / SNIPER_LIVE_DAY_LOSS_USD / SNIPER_LIVE_OUT
+# Safety: this only RESTARTS a live process that is already running (GitHub
+# can never turn live on from off), only when no position is open, once per
+# label. live-start.sh re-checks everything (key, caps, kill switch).
+LIVE_APPLY="$(kv deploy/run.env SNIPER_LIVE_APPLY)"
+if [ -n "$LIVE_APPLY" ] && [ "$LIVE_APPLY" != "$(kv "$STATE" LIVE_APPLIED)" ]; then
+  LT="$(kv deploy/run.env SNIPER_LIVE_TRADE_USD)"; LL="$(kv deploy/run.env SNIPER_LIVE_DAY_LOSS_USD)"
+  LO="$(kv deploy/run.env SNIPER_LIVE_OUT)"; LO="${LO:-paper-out/live1}"
+  if [ ! -f live.pid ] || ! kill -0 "$(cat live.pid)" 2>/dev/null; then
+    log "live apply $LIVE_APPLY: live is not running, nothing to restart (GitHub never starts live)"
+    set_kv "$STATE" LIVE_APPLIED "$LIVE_APPLY"
+  elif [ -s "$LO/live_open.json" ]; then
+    log "live apply $LIVE_APPLY: waiting, a live position is open"
+  elif [ -z "$LT" ] || [ -z "$LL" ]; then
+    log "live apply $LIVE_APPLY: SNIPER_LIVE_TRADE_USD / SNIPER_LIVE_DAY_LOSS_USD missing, not applied"
+  else
+    bash deploy/live-start.sh stop >> live-apply.log 2>&1
+    sleep 2
+    # 9>&- : the live process must not hold this script's lock.
+    setsid bash deploy/live-start.sh "$LT" "$LL" "$LO" >> live-apply.log 2>&1 < /dev/null 9>&- &
+    log "live apply $LIVE_APPLY: restarted live at \$$LT a trade, day stop \$$LL ($LO)"
+    set_kv "$STATE" LIVE_APPLIED "$LIVE_APPLY"
+  fi
+fi
+
 # --- 2. Settings --------------------------------------------------------------
 RUN="deploy/run.env"
 [ -f "$RUN" ] || { log "no $RUN in build"; exit 1; }

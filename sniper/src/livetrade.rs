@@ -301,12 +301,25 @@ pub struct LiveCfg {
     pub router: RouterCfg,
     pub venues: Vec<VenueKind>,
     pub max_behind_blocks: u64,
+    /// Payment coins live must NOT trade with (SNIPER_LIVE_BASES_OFF, e.g.
+    /// "USDG"). Paper still trades them. Empty = all supported coins allowed.
+    pub bases_off: Vec<String>,
 }
 
 impl LiveCfg {
     pub fn from_lookup(get: &dyn Fn(&str) -> Option<String>) -> Result<LiveCfg, String> {
-        Ok(LiveCfg { router: RouterCfg::from_lookup(get)?, venues: liveroute::live_venues_from(get)?, max_behind_blocks: max_behind_from(get) })
+        Ok(LiveCfg { router: RouterCfg::from_lookup(get)?, venues: liveroute::live_venues_from(get)?, max_behind_blocks: max_behind_from(get), bases_off: bases_off_from(get) })
     }
+}
+
+/// SNIPER_LIVE_BASES_OFF: comma list of payment coins live skips ("USDG").
+pub fn bases_off_from(get: &dyn Fn(&str) -> Option<String>) -> Vec<String> {
+    get("SNIPER_LIVE_BASES_OFF").unwrap_or_default().split(',').map(|s| s.trim().to_ascii_uppercase()).filter(|s| !s.is_empty()).collect()
+}
+
+/// Refusal when the pool's payment coin is switched off for live.
+pub fn base_refusal(base: &str, bases_off: &[String]) -> Option<String> {
+    bases_off.iter().any(|b| b.eq_ignore_ascii_case(base)).then(|| format!("live trading with {base} is switched off (SNIPER_LIVE_BASES_OFF)"))
 }
 
 /// How the SWAP of a batch ended (approvals are reported as errors only).
@@ -547,7 +560,7 @@ impl LiveTrader {
         refuse_reason(
             self.halted.as_deref(),
             self.open.is_some(),
-            liveroute::venue_refusal(&info.venue, info.base, &self.cfg.venues, &self.cfg.router),
+            liveroute::venue_refusal(&info.venue, info.base, &self.cfg.venues, &self.cfg.router).or_else(|| base_refusal(info.base, &self.cfg.bases_off)),
             in_hours(self.hours, toronto_hour(SystemTime::now())),
             self.ledger.allows(self.gate.max_trade_usd, self.gate.max_day_loss_usd),
         )
@@ -845,6 +858,17 @@ pub fn wallet_status(read_url: &str) -> Result<String, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn payment_coins_can_be_switched_off_for_live() {
+        let get = |k: &str| (k == "SNIPER_LIVE_BASES_OFF").then(|| " usdg , ".to_string());
+        let off = bases_off_from(&get);
+        assert_eq!(off, vec!["USDG".to_string()]);
+        assert!(base_refusal("USDG", &off).is_some());
+        assert!(base_refusal("WETH", &off).is_none() && base_refusal("ETH", &off).is_none());
+        // Not set: nothing is switched off.
+        assert!(bases_off_from(&|_| None).is_empty());
+    }
 
     #[test]
     fn timing_record_for_a_buy_and_a_sell() {

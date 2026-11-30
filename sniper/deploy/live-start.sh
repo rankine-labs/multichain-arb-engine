@@ -88,6 +88,9 @@ ARGS+=(
   "SNIPER_LIVE_DAY_LOSS_USD=$LOSS"
   "SNIPER_LIVE_LEDGER=$OUT/live-ledger.json"
 )
+# Payment coins switched off for live (run.env SNIPER_LIVE_BASES_OFF, e.g. USDG).
+BO="$(kv "$RUN" SNIPER_LIVE_BASES_OFF)"
+[ -n "$BO" ] && ARGS+=("SNIPER_LIVE_BASES_OFF=$BO")
 
 # V4 pool keys catch-up, as the cron does before a paper start.
 V4RPC="$(printf '%s\n' "${ARGS[@]}" | grep '^SNIPER_RHC_HTTP=' | tail -1 | cut -d= -f2-)"

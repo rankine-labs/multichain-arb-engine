@@ -164,6 +164,30 @@ def main():
     b = balances()
     print("wallet: " + (f"{b[0]:.4f} ETH | {b[1]:.4f} WETH | {b[2]:.2f} USDG" if b else "public node did not answer"))
 
+    # Last live records (newest last), so problems can be read from GitHub.
+    rows = []
+    for line in open(os.path.join(out, "live_trades.jsonl")):
+        try:
+            rows.append(json.loads(line))
+        except ValueError:
+            pass
+    print("\nlast live records:")
+    for d in rows[-10:]:
+        t = (d.get("pos") or {}).get("opened_unix")
+        when = datetime.datetime.fromtimestamp(t, TZ).strftime("%b %d %H:%M") if t else "      "
+        err = str(d.get("error") or d.get("warning") or "")[:90]
+        net = d.get("real_net_usd")
+        print(f"  {when} {d.get('event',''):12s} {str(d.get('venue','')):3s} {str(d.get('base','')):5s} {(d.get('token') or '')[:10]} "
+              f"{str(d.get('reason') or ''):24s} {money(net) if isinstance(net, (int, float)) else '':>8s} {err}")
+    # Coins from recent buys still sitting in the wallet (should all be 0).
+    data = "0x70a08231" + WALLET[2:].lower().rjust(64, "0")
+    held = []
+    for tok in dict.fromkeys(d.get("token") for d in rows[-30:] if d.get("token")):
+        r = rpc("eth_call", [{"to": tok, "data": data}, "latest"])
+        if r and int(r, 16) > 0:
+            held.append(f"{tok} ({int(r, 16)} units)")
+    print("coins still held from recent buys: " + (", ".join(held) if held else "none"))
+
 
 if __name__ == "__main__":
     main()
