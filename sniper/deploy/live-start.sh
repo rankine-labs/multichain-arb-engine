@@ -95,7 +95,7 @@ if [ -f deploy/v4-history.py ] && [ -f paper-out/v4_history_progress.json ]; the
   SNIPER_RHC_HTTP="$V4RPC" timeout 600 python3 deploy/v4-history.py paper-out > /dev/null 2>> v4-catchup.log || true
 fi
 
-env "${ARGS[@]}" nohup "$HERE/sniper" paper >> live.log 2>&1 &
+env "${ARGS[@]}" nohup "$HERE/sniper" paper >> live.log 2>&1 8>&- &   # 8>&-: the live process must not hold the start lock
 echo $! > "$PIDF"
 sleep 5
 if alive; then
