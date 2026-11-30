@@ -51,6 +51,11 @@ LOSS="${2:?usage: live-start.sh <trade_usd> <day_loss_usd> [out_folder]}"
 OUT="${3:-paper-out/live1}"
 
 # --- refuse unless it is safe to start ---
+# One start at a time: the start-up (key/V4 catch-up) can take a minute, and on
+# Nov 30 a second start launched during that minute ran a duplicate live
+# process. The lock is held until this script exits.
+exec 8>"$HERE/.live-start.lock"
+flock -n 8 || { echo "live: refuse: another live start is already in progress"; exit 1; }
 [ "$(kv "$RUN" SNIPER_ENABLED)" = "0" ] || { echo "live: refuse: set SNIPER_ENABLED=0 in run.env first (cron paper bot must be off)"; exit 1; }
 alive && { echo "live: refuse: already running (pid $(cat "$PIDF"))"; exit 1; }
 if pgrep -f "sniper paper$" >/dev/null; then echo "live: refuse: a sniper paper process is still running"; exit 1; fi
