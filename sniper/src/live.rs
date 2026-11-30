@@ -464,6 +464,17 @@ impl Ledger {
         self.realized_usd += net_usd;
         self.trades += 1;
     }
+
+    /// A new UTC day has started while we kept running: start the daily stop
+    /// from zero again (before Nov 30 this only happened on a restart, so a
+    /// day that hit the stop blocked every following day too). True if reset.
+    pub fn roll(&mut self, today: u64) -> bool {
+        if today != self.day {
+            *self = Ledger { day: today, realized_usd: 0.0, trades: 0 };
+            return true;
+        }
+        false
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -841,6 +852,20 @@ pub fn dry_fire_usd(url: &str, pool: &str, usd: f64, slip_bps: u64) -> Result<St
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn daily_stop_resets_at_the_new_day_without_a_restart() {
+        let mut l = Ledger { day: 100, realized_usd: -10.1, trades: 33 };
+        // Stopped for the day: one more $10 trade could pass the $20 cap.
+        assert!(!l.allows(10.0, 20.0));
+        // Same day: nothing changes.
+        assert!(!l.roll(100));
+        assert_eq!(l.trades, 33);
+        // Next UTC day: back to zero, trading allowed again.
+        assert!(l.roll(101));
+        assert_eq!((l.day, l.realized_usd, l.trades), (101, 0.0, 0));
+        assert!(l.allows(10.0, 20.0));
+    }
 
     #[test]
     fn gas_cache_used_only_while_fresh() {

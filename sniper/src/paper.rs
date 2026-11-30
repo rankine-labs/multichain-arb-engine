@@ -2759,6 +2759,7 @@ pub fn run(cfg: Config) -> Result<(), String> {
                     if let Some(lt) = live.as_mut().filter(|_| live_mirrors(young)) {
                         // Stale-signal guard: never send a buy decided too far
                         // behind the chain (PR #249 lesson). Paper still trades it.
+                        lt.roll_day();
                         match lt.refuse(&info).or_else(|| lt.refuse_stale(&delay)) {
                             None => {
                                 // Speed log: rush block + when its logs were in hand.
@@ -2937,6 +2938,7 @@ pub fn run(cfg: Config) -> Result<(), String> {
                         }
                     }
                 }
+                lt.roll_day();
                 eprintln!("{}", lt.status());
             }
             if let Err(e) = v4keys.save_if_dirty(&keys_path) {

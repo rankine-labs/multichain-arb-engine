@@ -213,7 +213,8 @@ fn trader(url: &str, dir: &Path, venues: Vec<VenueKind>) -> LiveTrader {
     let signer = Signer::from_hex(KEY1).unwrap();
     let sender = Sender::new(sniper::sellcheck::Rpc::new(url), sniper::sellcheck::Rpc::new(url), signer).unwrap();
     let gate = Gate { key_file: dir.join("unused-key"), max_trade_usd: 5.0, max_day_loss_usd: 10.0, ledger: dir.join("ledger.json") };
-    let ledger = Ledger { day: 1, realized_usd: 0.0, trades: 0 };
+    // Today (UTC), so the new-day reset does not fire in the middle of the test.
+    let ledger = Ledger { day: sniper::live::utc_day(std::time::SystemTime::now()), realized_usd: 0.0, trades: 0 };
     let cfg = LiveCfg { router: RouterCfg::default(), venues, max_behind_blocks: 5 };
     LiveTrader::assemble(sender, gate, ledger, None, cfg, url, dir)
 }

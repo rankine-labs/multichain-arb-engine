@@ -554,6 +554,18 @@ impl LiveTrader {
     }
 
     /// The stale-signal guard for one buy (see `stale_reason`).
+    /// Start a new daily stop at the UTC day change (called before every
+    /// live decision and every status line). Logged once when it happens.
+    pub fn roll_day(&mut self) {
+        let today = live::utc_day(SystemTime::now());
+        let (old_day, old_usd, old_n) = (self.ledger.day, self.ledger.realized_usd, self.ledger.trades);
+        if self.ledger.roll(today) {
+            let _ = self.ledger.save(&self.gate.ledger);
+            self.log(json!({"event": "new_day", "day": today, "prev_day": old_day, "prev_realized_usd": old_usd, "prev_trades": old_n}));
+            eprintln!("LIVE: new day: daily stop reset (yesterday ${old_usd:+.2} over {old_n} trades)");
+        }
+    }
+
     pub fn refuse_stale(&self, delay: &Value) -> Option<String> {
         stale_reason(delay, self.cfg.max_behind_blocks)
     }
@@ -737,6 +749,7 @@ impl LiveTrader {
         let base_out = received_from(base_before, base_after, native, r.gas_wei);
         let gas_total = pos.gas_eth + r.gas_eth;
         let net = real_net_usd_dec(pos.base_in, base_out, dec, pos.usd_per_base, gas_total, usd_per_eth);
+        self.roll_day();
         self.ledger.record(net);
         self.ledger.save(&self.gate.ledger)?;
         let usd_in = uf(pos.base_in) / 10f64.powi(dec) * pos.usd_per_base;
@@ -780,6 +793,7 @@ impl LiveTrader {
             }
             None => real_net_usd_dec(pos.base_in, U256::ZERO, dec, pos.usd_per_base, pos.gas_eth, usd_per_eth),
         };
+        self.roll_day();
         self.ledger.record(net);
         self.ledger.save(&self.gate.ledger)?;
         self.log(json!({"event": "sell_nothing", "token": pos.token, "reason": reason, "measured": pos.sell_base_before.is_some(), "real_net_usd": net, "day_realized_usd": self.ledger.realized_usd}));
