@@ -18,6 +18,7 @@ import datetime
 import glob
 import json
 import os
+import time
 import statistics
 import sys
 import urllib.request
@@ -113,10 +114,20 @@ def main():
         mode = [l for l in open("live.log", errors="replace").readlines()[-30000:] if l.startswith("LIVE MODE ON")]
         if mode:
             print("settings: " + mode[-1].split("|")[1].strip() + " | " + mode[-1].split("|")[2].strip())
-    if os.path.exists("live-apply.log"):
-        tail = [l.strip() for l in open("live-apply.log", errors="replace").readlines()[-3:] if l.strip()]
+    # The cron logs its own "live apply <label>: ..." lines in cron.log.
+    if os.path.exists("cron.log"):
+        tail = [l.strip() for l in open("cron.log", errors="replace").readlines()[-20000:] if "live apply" in l]
         if tail:
-            print("last GitHub-applied restart: " + tail[-1][:150])
+            print("last GitHub live change: " + tail[-1][:160])
+    if running:
+        try:
+            # Process start time: seconds since boot -> wall clock.
+            ticks = int(open(f"/proc/{pid}/stat").read().rsplit(")", 1)[1].split()[19])
+            boot = float(open("/proc/uptime").read().split()[0])
+            started = time.time() - boot + ticks / os.sysconf("SC_CLK_TCK")
+            print("live process started: " + time.strftime("%b %d %H:%M UTC", time.gmtime(started)))
+        except (OSError, ValueError, IndexError):
+            pass
     try:
         led = json.load(open(os.path.join(out, "live-ledger.json")))
         print(f"today (daily-cap view, UTC day): {money(led.get('realized_usd', 0.0))} over {led.get('trades', 0)} trades")
