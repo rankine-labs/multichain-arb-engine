@@ -94,6 +94,8 @@ BO="$(kv "$RUN" SNIPER_LIVE_BASES_OFF)"
 # ETH/WETH auto-balance (1 = on) and positions open at once (program caps at 3).
 RB="$(kv "$RUN" SNIPER_LIVE_REBALANCE)"; [ -n "$RB" ] && ARGS+=("SNIPER_LIVE_REBALANCE=$RB")
 MO="$(kv "$RUN" SNIPER_LIVE_MAX_OPEN)"; [ -n "$MO" ] && ARGS+=("SNIPER_LIVE_MAX_OPEN=$MO")
+# Which pool types live may trade (default v3,v4), e.g. v3 to pause V4.
+LV="$(kv "$RUN" SNIPER_LIVE_VENUES)"; [ -n "$LV" ] && ARGS+=("SNIPER_LIVE_VENUES=$LV")
 
 # V4 pool keys catch-up, as the cron does before a paper start.
 V4RPC="$(printf '%s\n' "${ARGS[@]}" | grep '^SNIPER_RHC_HTTP=' | tail -1 | cut -d= -f2-)"

@@ -324,6 +324,14 @@ if [ -n "$TOKEN" ] && [ $((NOW - LAST)) -ge $((REPORT_EVERY_MIN * 60)) ]; then
        { [ ! -f "$BT" ] || [ -n "$(find "$BT" -mmin +360 2>/dev/null)" ] || [ deploy/rules-backtest.py -nt "$BT" ]; }; then
       timeout 120 nice python3 -I deploy/rules-backtest.py paper-out/live1 > "$BT.tmp" 2>&1 && mv "$BT.tmp" "$BT"
     fi
+    # Read-only chain check of coins that vanished from the live wallet
+    # (who moved them). Re-run at most hourly; cached in a file.
+    VC="paper-out/vanished-check.txt"
+    if [ -f deploy/vanished-check.py ] && grep -q '"sell_nothing"' paper-out/live1/live_trades.jsonl 2>/dev/null && \
+       { [ ! -f "$VC" ] || [ -n "$(find "$VC" -mmin +60 2>/dev/null)" ] || [ deploy/vanished-check.py -nt "$VC" ]; }; then
+      timeout 120 python3 -I deploy/vanished-check.py paper-out/live1 > "$VC.tmp" 2>&1 && mv "$VC.tmp" "$VC"
+    fi
+    if [ -f "$VC" ]; then REPORT="$REPORT=== VANISHED COINS CHECK ($(date -u -r "$VC" '+%m-%d %H:%M') UTC) ==="$'\n'"$(head -40 "$VC")"$'\n\n'; fi
     if [ -f "$BT" ]; then REPORT="$REPORT=== LIVE SETTINGS BACKTEST ($(date -u -r "$BT" '+%m-%d %H:%M') UTC) ==="$'\n'"$(head -20 "$BT")"$'\n\n'; fi
     REMOTE="$(kv "$CONF" REMOTE_REPORT)"; [ -n "$REMOTE" ] || REMOTE="$(kv "$RUN" SNIPER_REMOTE_REPORT)"
     if [ -n "$REMOTE" ]; then
