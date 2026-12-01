@@ -91,6 +91,9 @@ ARGS+=(
 # Payment coins switched off for live (run.env SNIPER_LIVE_BASES_OFF, e.g. USDG).
 BO="$(kv "$RUN" SNIPER_LIVE_BASES_OFF)"
 [ -n "$BO" ] && ARGS+=("SNIPER_LIVE_BASES_OFF=$BO")
+# ETH/WETH auto-balance (1 = on) and positions open at once (program caps at 3).
+RB="$(kv "$RUN" SNIPER_LIVE_REBALANCE)"; [ -n "$RB" ] && ARGS+=("SNIPER_LIVE_REBALANCE=$RB")
+MO="$(kv "$RUN" SNIPER_LIVE_MAX_OPEN)"; [ -n "$MO" ] && ARGS+=("SNIPER_LIVE_MAX_OPEN=$MO")
 
 # V4 pool keys catch-up, as the cron does before a paper start.
 V4RPC="$(printf '%s\n' "${ARGS[@]}" | grep '^SNIPER_RHC_HTTP=' | tail -1 | cut -d= -f2-)"
