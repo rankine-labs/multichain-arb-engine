@@ -21,6 +21,7 @@
 //   report.rs    coverage / lead time / follow-through numbers
 //   venue.rs     Uniswap V3 / V4 / V2 venue facts for the paper trader
 // ============================================================================
+pub mod burnscan;
 pub mod calibrate;
 pub mod curve;
 pub mod engine;

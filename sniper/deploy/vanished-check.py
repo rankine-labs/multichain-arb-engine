@@ -43,7 +43,7 @@ def rpc(method, params):
 
 def topic_addr(a):
     """Address as a 32-byte log topic."""
-    return "0x" + "0" * 24 + a.lower().replace("0x", "")
+    return "0x" + a.lower().replace("0x", "").rjust(64, "0")
 
 
 def addr_of(topic):
@@ -92,6 +92,26 @@ def check(sell, buy):
     lines.append(f"  coins delivered to our wallet by the buy: {got}")
     if buy_block is None:
         return lines
+    # Would the new pre-buy check (src/burnscan.rs) have caught it? Look for
+    # an outsider burning a normal wallet's coins in the 20k blocks BEFORE our buy.
+    first = min(int(rpc("eth_getTransactionReceipt", [h])["blockNumber"], 16) for h in hashes)
+    before = []
+    b = max(0, first - 20000)
+    while b < first:
+        e = min(first - 1, b + 9999)
+        before += rpc("eth_getLogs", [{"address": tok, "fromBlock": hex(b), "toBlock": hex(e),
+                                       "topics": [TRANSFER, None, [topic_addr("0xdead"), topic_addr("0x0")]]}])
+        b = e + 1
+    caught = None
+    for lg in reversed(before[-8:]):
+        holder = addr_of(lg["topics"][1])
+        if holder == "0x" + "0" * 40:
+            continue
+        sender = ((rpc("eth_getTransactionByHash", [lg["transactionHash"]]) or {}).get("from") or "").lower()
+        if sender and sender != holder and rpc("eth_getCode", [holder, "latest"]) in ("0x", None):
+            caught = f"{sender} burned holder {holder} at block {int(lg['blockNumber'], 16)}"
+            break
+    lines.append(f"  new pre-buy check: {len(before)} burn(s) before our buy -> " + (f"WOULD HAVE SKIPPED ({caught})" if caught else "would NOT have caught it"))
     head = int(rpc("eth_blockNumber", []), 16)
     end = min(head, buy_block + LOOK_AHEAD)
     outs = []

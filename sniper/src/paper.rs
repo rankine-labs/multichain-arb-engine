@@ -641,10 +641,35 @@ pub fn note_rush(hist: &mut VecDeque<u64>, block: u64, window: u64) {
     }
 }
 
+/// Where the balance-wiper check runs (SNIPER_BURNSCAN).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BurnScanOn {
+    Off,
+    V4,
+    All,
+}
+
+impl BurnScanOn {
+    pub fn from(v: Option<&str>) -> Self {
+        match v.map(|s| s.trim().to_ascii_lowercase()).as_deref() {
+            Some("off") | Some("0") => BurnScanOn::Off,
+            Some("all") => BurnScanOn::All,
+            _ => BurnScanOn::V4,
+        }
+    }
+    pub fn covers(&self, venue: &str) -> bool {
+        match self {
+            BurnScanOn::Off => false,
+            BurnScanOn::All => true,
+            BurnScanOn::V4 => venue == "v4",
+        }
+    }
+}
+
 /// One hour in blocks (for the skip-first-rush window).
 pub const HOUR_BLOCKS: u64 = (3600.0 / BLOCK_SECS) as u64;
 
-pub const SKIP_REASONS: [&str; 15] = [
+pub const SKIP_REASONS: [&str; 16] = [
     "blocked token",
     "pool too young",
     "pool age unknown",
@@ -659,6 +684,7 @@ pub const SKIP_REASONS: [&str; 15] = [
     "already jumped",
     "few real buyers",
     "too thin",
+    "rigged coin",
     "unsafe",
 ];
 /// Index of the trap-check reason ("unsafe") in SKIP_REASONS.
@@ -1043,6 +1069,10 @@ pub struct Config {
     pub auto_max_rt: f64,
     /// Run the tax/trap check before every buy (SNIPER_TAXCHECK=off disables).
     pub taxcheck: bool,
+    /// Balance-wiper scam check before a buy (SNIPER_BURNSCAN: v4 default,
+    /// all, off). V4 only by default: every wiped coin so far was V4, and it
+    /// adds node calls to the buy path.
+    pub burnscan: BurnScanOn,
     pub http: String,
     /// Optional websocket node (e.g. Chainstack). When set, swaps are PUSHED
     /// to us as each block is made (eth_subscribe "logs") instead of asking
@@ -1207,6 +1237,7 @@ impl Config {
             sizes: std::env::var("SNIPER_SIZES").unwrap_or_else(|_| "25,50,100".into()).split(',').filter_map(|x| x.trim().parse().ok()).collect(),
             auto_max_rt: std::env::var("SNIPER_AUTO_MAX_RT_PCT").ok().and_then(|v| v.parse::<f64>().ok()).unwrap_or(1.5) / 100.0,
             taxcheck: std::env::var("SNIPER_TAXCHECK").map(|v| v != "off").unwrap_or(true),
+            burnscan: BurnScanOn::from(std::env::var("SNIPER_BURNSCAN").ok().as_deref()),
             out: PathBuf::from(std::env::var("SNIPER_OUT").unwrap_or_else(|_| format!("paper-out/{unix}"))),
             duration: Some(f("SNIPER_DURATION_SECS", 0.0)).filter(|d| *d > 0.0).map(Duration::from_secs_f64),
             usd: f("SNIPER_PAPER_USD", 50.0),
@@ -1509,6 +1540,7 @@ pub fn run(cfg: Config) -> Result<(), String> {
         );
     }
     let mut taxcheck = crate::taxcheck::Checker::default();
+    let mut burnscan = crate::burnscan::BurnScan::new();
     let agent = ureq::Agent::config_builder().timeout_global(Some(Duration::from_secs(10))).build().new_agent();
     let mut eth = eth_usd(&quoter).ok_or("could not price ETH in USDG (node or quoter unreachable)")?;
     let mut eth_at = Instant::now();
@@ -2717,6 +2749,27 @@ pub fn run(cfg: Config) -> Result<(), String> {
                     continue;
                 }
             }
+            // Balance-wiper scam check (burnscan.rs): an outside wallet has
+            // burned a holder's coins of this token recently -> rigged coin.
+            // A scan that can't complete is a skip too (unchecked = unsafe).
+            if cfg.burnscan.covers(info.venue_name()) {
+                let head = head_seen.unwrap_or(r.block).max(r.block);
+                match burnscan.check(&rpc, &info.token, head) {
+                    Ok(None) => {}
+                    Ok(Some(why)) => {
+                        n_unsafe += 1;
+                        block(&mut blocklist, &info.token, &format!("rigged coin: {why}"));
+                        creators.block(&rpc, &ages, &r.pool, &format!("rigged coin {}: {why}", info.token));
+                        skip(&mut f_sig, format!("rigged coin ({why})"))?;
+                        continue;
+                    }
+                    Err(e) => {
+                        n_unsafe += 1;
+                        skip(&mut f_sig, format!("rigged coin check failed ({e})"))?;
+                        continue;
+                    }
+                }
+            }
             let usd_per_base = if info.base == "USDG" { 1.0 } else { eth };
             let raw = |usd: f64| U256::from(((usd / usd_per_base) * 10f64.powi(base_decimals(info.base))) as u128);
             // Size study: price this trade at every size, plus an instant
@@ -3859,7 +3912,7 @@ mod tests {
         // only "busy" is left in the old busy/no-quote bucket
         assert!(r.contains("skipped (busy or no quote) 1 | blocked as unsafe 2"), "{r}");
         assert!(
-            r.contains("skips: blocked token 1 | pool too young 0 | pool age unknown 1 | first rush 0 | blocked creator 0 | coin cooling off 0 | stop-loss cooldown 0 | repeat-buy limit 0 | unsafe hook 1 | unknown v4 pool 1 | no sell history 2 | already jumped 1 | few real buyers 1 | too thin 1 | unsafe 2 | average trade size $37.50"),
+            r.contains("skips: blocked token 1 | pool too young 0 | pool age unknown 1 | first rush 0 | blocked creator 0 | coin cooling off 0 | stop-loss cooldown 0 | repeat-buy limit 0 | unsafe hook 1 | unknown v4 pool 1 | no sell history 2 | already jumped 1 | few real buyers 1 | too thin 1 | rigged coin 0 | unsafe 2 | average trade size $37.50"),
             "{r}"
         );
         let _ = fs::remove_dir_all(&dir);
