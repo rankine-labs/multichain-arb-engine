@@ -1,0 +1,165 @@
+#!/usr/bin/env python3
+# ============================================================================
+# rules-backtest.py: would the new live settings have helped? Read-only.
+#
+# Plain English:
+#   Replays every recorded main-group paper trade (young test excluded) in
+#   block order, scaled to the live trade size ($5 by default), and applies
+#   what live would actually do:
+#     - V3 10-minute cooldown after a stop-loss (already live)
+#     - up to N positions open at once (1 = today's live)
+#     - daily loss cap: a buy is allowed only if
+#           -(today's realized) + size * (open positions + 1) <= cap
+#       (same rule as live; resets at UTC midnight)
+#     - optional per-coin rules (the ones just built):
+#         stop-streak: 3 stop-losses on a coin within 30 min -> coin blocked
+#                      until UTC midnight
+#         repeat-buy:  max 3 buys of a coin per 30 min
+#   Skipped trades simply don't happen. Paper fills are optimistic (no
+#   missed fills, no vanished coins), so read the numbers as "relative",
+#   not as a promise.
+#
+# Usage (from ~/sniper-bin):
+#   python3 -I deploy/rules-backtest.py paper-out/live1 [more run folders]
+#   SIZE=5 DAYS=7 python3 -I deploy/rules-backtest.py paper-out/live1
+# ============================================================================
+import collections
+import json
+import os
+import sys
+import time
+
+BLOCK_S = 0.11426          # measured Robinhood Chain seconds per block
+REF_BLOCK = 121975155      # block at 2026-11-24 04:59:18 UTC (from the wallet export)
+REF_UNIX = 1795496358      # same moment as unix seconds
+V3_COOL_S = 600            # V3 cooldown after a stop-loss (live setting)
+
+
+def unix_of(block):
+    """Approximate unix seconds of a block."""
+    return REF_UNIX + (block - REF_BLOCK) * BLOCK_S
+
+
+def load(dirs, days):
+    """Closed main-group paper trades from the run folders, de-duplicated,
+    limited to the last `days` days, sorted by open block."""
+    seen, out = set(), []
+    since = time.time() - days * 86400
+    for d in dirs:
+        p = os.path.join(d, "paper_trades.jsonl")
+        if not os.path.exists(p):
+            continue
+        for line in open(p):
+            try:
+                t = json.loads(line)
+            except ValueError:
+                continue
+            if not isinstance(t.get("net_usd"), (int, float)) or "open_block" not in t or t.get("group") == "young":
+                continue
+            if unix_of(t["open_block"]) < since:
+                continue
+            key = (t["open_block"], (t.get("token") or "").lower())
+            if key in seen:
+                continue
+            seen.add(key)
+            t["_open"] = unix_of(t["open_block"])
+            t["_close"] = unix_of(t.get("close_block") or t["open_block"] + 525)  # ~60 s if missing
+            out.append(t)
+    out.sort(key=lambda t: t["open_block"])
+    return out
+
+
+def replay(trades, size, max_open, cap, rules):
+    """Replay with the live rules. Returns (kept trades with scaled net, skip counts)."""
+    opens = []                               # (close time, coin) of open positions
+    realized = collections.defaultdict(float)  # UTC day -> realized $ (closed so far)
+    pending = []                             # (close time, day, net) not yet realized
+    stops = collections.defaultdict(list)    # coin -> stop-loss close times
+    buys = collections.defaultdict(list)     # coin -> buy times
+    blocked_until = {}                       # coin -> unix time
+    last_v3_stop = {}                        # coin -> close time
+    kept, skips = [], collections.Counter()
+    for t in trades:
+        now = t["_open"]
+        coin = (t.get("token") or "").lower()
+        # Close anything finished by now (realize its result on its close day).
+        opens = [o for o in opens if o[0] > now]
+        still = []
+        for c, d, n in pending:
+            if c <= now:
+                realized[d] += n
+            else:
+                still.append((c, d, n))
+        pending = still
+        day = int(now // 86400)
+        if rules and blocked_until.get(coin, 0) > now:
+            skips["stop-streak block"] += 1
+            continue
+        if t.get("venue") == "v3" and coin in last_v3_stop and now - last_v3_stop[coin] < V3_COOL_S:
+            skips["v3 cooldown"] += 1
+            continue
+        if rules and len([b for b in buys[coin] if now - b < 1800]) >= 3:
+            skips["repeat-buy limit"] += 1
+            continue
+        if any(c == coin for _, c in opens):
+            skips["coin already open"] += 1
+            continue
+        if len(opens) >= max_open:
+            skips["slots full"] += 1
+            continue
+        if -realized[day] + size * (len(opens) + 1) > cap:
+            skips["daily cap"] += 1
+            continue
+        usd_in = t.get("usd_in") or 100.0
+        net = t["net_usd"] * size / usd_in
+        kept.append((t, net))
+        opens.append((t["_close"], coin))
+        pending.append((t["_close"], int(t["_close"] // 86400), net))
+        buys[coin].append(now)
+        if t.get("reason") == "stop_loss":
+            if t.get("venue") == "v3":
+                last_v3_stop[coin] = t["_close"]
+            s = [x for x in stops[coin] if t["_close"] - x < 1800] + [t["_close"]]
+            stops[coin] = s
+            if rules and len(s) >= 3:
+                blocked_until[coin] = (int(t["_close"] // 86400) + 1) * 86400
+                stops[coin] = []
+    return kept, skips
+
+
+def line(name, kept, skips):
+    """One summary line: total, trades, win rate, worst day, max drawdown."""
+    by_day = collections.defaultdict(float)
+    eq = peak = dd = 0.0
+    wins = 0
+    for t, n in kept:
+        by_day[time.strftime("%m-%d", time.gmtime(t["_close"]))] += n
+        eq += n
+        peak = max(peak, eq)
+        dd = min(dd, eq - peak)
+        wins += n > 0
+    tot = sum(n for _, n in kept)
+    wr = 100 * wins / len(kept) if kept else 0
+    worst = min(by_day.values()) if by_day else 0
+    top = ", ".join(f"{k} {v}" for k, v in skips.most_common(3))
+    return f"{name:30s} {tot:+7.2f} | {len(kept):4d} trades {wr:3.0f}% won | worst day {worst:+6.2f} | max dip {dd:+6.2f} | skipped: {top}"
+
+
+def main():
+    size = float(os.environ.get("SIZE", "5"))
+    days = float(os.environ.get("DAYS", "7"))
+    dirs = sys.argv[1:] or ["paper-out/live1"]
+    trades = load(dirs, days)
+    if not trades:
+        print("rules backtest: no paper trades found in", " ".join(dirs))
+        return
+    span = (trades[-1]["_open"] - trades[0]["_open"]) / 86400
+    print(f"rules backtest: {len(trades)} paper trades over {span:.1f} days, replayed at ${size:g}/trade (paper fills, optimistic)")
+    for max_open, cap in ((1, 15), (2, 15), (3, 15), (3, 25)):
+        for rules in (False, True):
+            name = f"{max_open} at once, cap ${cap:g}, rules {'ON' if rules else 'off'}"
+            print(line(name, *replay(trades, size, max_open, cap, rules)))
+
+
+if __name__ == "__main__":
+    main()

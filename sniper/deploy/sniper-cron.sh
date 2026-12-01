@@ -317,6 +317,14 @@ if [ -n "$TOKEN" ] && [ $((NOW - LAST)) -ge $((REPORT_EVERY_MIN * 60)) ]; then
       REPORT="=== LIVE (real money) ==="$'\n'"$LR"$'\n\n'"=== PAPER ==="$'\n'"$REPORT"
       if [ -f live.pid ] && kill -0 "$(cat live.pid)" 2>/dev/null; then RUNNING_NOW="$RUNNING_NOW | LIVE trading running"; fi
     fi
+    # Read-only backtest of the live settings on the last 7 days of paper
+    # trades (live's paper twin). Re-run at most every 6 h; cached in a file.
+    BT="paper-out/rules-backtest.txt"
+    if [ -f deploy/rules-backtest.py ] && [ -f paper-out/live1/paper_trades.jsonl ] && \
+       { [ ! -f "$BT" ] || [ -n "$(find "$BT" -mmin +360 2>/dev/null)" ] || [ deploy/rules-backtest.py -nt "$BT" ]; }; then
+      timeout 120 nice python3 -I deploy/rules-backtest.py paper-out/live1 > "$BT.tmp" 2>&1 && mv "$BT.tmp" "$BT"
+    fi
+    if [ -f "$BT" ]; then REPORT="$REPORT=== LIVE SETTINGS BACKTEST ($(date -u -r "$BT" '+%m-%d %H:%M') UTC) ==="$'\n'"$(head -20 "$BT")"$'\n\n'; fi
     REMOTE="$(kv "$CONF" REMOTE_REPORT)"; [ -n "$REMOTE" ] || REMOTE="$(kv "$RUN" SNIPER_REMOTE_REPORT)"
     if [ -n "$REMOTE" ]; then
       RR="$(curl -s -m 5 "$REMOTE" 2>/dev/null | head -60)"
