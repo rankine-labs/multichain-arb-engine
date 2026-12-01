@@ -69,8 +69,10 @@ def load(dirs, days):
     return out
 
 
-def replay(trades, size, max_open, cap, rules):
-    """Replay with the live rules. Returns (kept trades with scaled net, skip counts)."""
+def replay(trades, size, max_open, cap, streak=0, buys_max=0):
+    """Replay with the live rules. streak = stop-losses in 30 min that block a
+    coin till UTC midnight (0 = off); buys_max = max buys of a coin per 30 min
+    (0 = off). Returns (kept trades with scaled net, skip counts)."""
     opens = []                               # (close time, coin) of open positions
     realized = collections.defaultdict(float)  # UTC day -> realized $ (closed so far)
     pending = []                             # (close time, day, net) not yet realized
@@ -92,13 +94,13 @@ def replay(trades, size, max_open, cap, rules):
                 still.append((c, d, n))
         pending = still
         day = int(now // 86400)
-        if rules and blocked_until.get(coin, 0) > now:
+        if streak and blocked_until.get(coin, 0) > now:
             skips["stop-streak block"] += 1
             continue
         if t.get("venue") == "v3" and coin in last_v3_stop and now - last_v3_stop[coin] < V3_COOL_S:
             skips["v3 cooldown"] += 1
             continue
-        if rules and len([b for b in buys[coin] if now - b < 1800]) >= 3:
+        if buys_max and len([b for b in buys[coin] if now - b < 1800]) >= buys_max:
             skips["repeat-buy limit"] += 1
             continue
         if any(c == coin for _, c in opens):
@@ -121,7 +123,7 @@ def replay(trades, size, max_open, cap, rules):
                 last_v3_stop[coin] = t["_close"]
             s = [x for x in stops[coin] if t["_close"] - x < 1800] + [t["_close"]]
             stops[coin] = s
-            if rules and len(s) >= 3:
+            if streak and len(s) >= streak:
                 blocked_until[coin] = (int(t["_close"] // 86400) + 1) * 86400
                 stops[coin] = []
     return kept, skips
@@ -155,10 +157,13 @@ def main():
         return
     span = (trades[-1]["_open"] - trades[0]["_open"]) / 86400
     print(f"rules backtest: {len(trades)} paper trades over {span:.1f} days, replayed at ${size:g}/trade (paper fills, optimistic)")
-    for max_open, cap in ((1, 15), (2, 15), (3, 15), (3, 25)):
-        for rules in (False, True):
-            name = f"{max_open} at once, cap ${cap:g}, rules {'ON' if rules else 'off'}"
-            print(line(name, *replay(trades, size, max_open, cap, rules)))
+    for max_open in (1, 2, 3):
+        print(line(f"{max_open} at once, no new rules", *replay(trades, size, max_open, 15)))
+    for streak in (2, 3, 4):
+        print(line(f"1 at once, {streak}-stop streak", *replay(trades, size, 1, 15, streak=streak)))
+    for bm in (3, 6, 10):
+        print(line(f"1 at once, max {bm} buys/30m", *replay(trades, size, 1, 15, buys_max=bm)))
+    print(line("2 at once, 3-stop streak", *replay(trades, size, 2, 15, streak=3)))
 
 
 if __name__ == "__main__":
