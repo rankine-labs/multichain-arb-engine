@@ -69,7 +69,7 @@ def load(dirs, days):
     return out
 
 
-def replay(trades, size, max_open, cap, streak=0, buys_max=0):
+def replay(trades, size, max_open, cap, streak=0, buys_max=0, streak_win=1800):
     """Replay with the live rules. streak = stop-losses in 30 min that block a
     coin till UTC midnight (0 = off); buys_max = max buys of a coin per 30 min
     (0 = off). Returns (kept trades with scaled net, skip counts)."""
@@ -121,7 +121,7 @@ def replay(trades, size, max_open, cap, streak=0, buys_max=0):
         if t.get("reason") == "stop_loss":
             if t.get("venue") == "v3":
                 last_v3_stop[coin] = t["_close"]
-            s = [x for x in stops[coin] if t["_close"] - x < 1800] + [t["_close"]]
+            s = [x for x in stops[coin] if t["_close"] - x < streak_win] + [t["_close"]]
             stops[coin] = s
             if streak and len(s) >= streak:
                 blocked_until[coin] = (int(t["_close"] // 86400) + 1) * 86400
@@ -159,11 +159,12 @@ def main():
     print(f"rules backtest: {len(trades)} paper trades over {span:.1f} days, replayed at ${size:g}/trade (paper fills, optimistic)")
     for max_open in (1, 2, 3):
         print(line(f"{max_open} at once, no new rules", *replay(trades, size, max_open, 15)))
-    for streak in (2, 3, 4):
-        print(line(f"1 at once, {streak}-stop streak", *replay(trades, size, 1, 15, streak=streak)))
-    for bm in (3, 6, 10):
-        print(line(f"1 at once, max {bm} buys/30m", *replay(trades, size, 1, 15, buys_max=bm)))
-    print(line("2 at once, 3-stop streak", *replay(trades, size, 2, 15, streak=3)))
+    # Stop-streak: N stop-losses on a coin within W minutes -> blocked till
+    # UTC midnight. V3 already waits 10 min after each stop, so short windows
+    # rarely fire on V3.
+    for streak in (3, 4):
+        for win in (30, 60, 90):
+            print(line(f"{streak} stops in {win}m", *replay(trades, size, 1, 15, streak=streak, streak_win=win * 60)))
 
 
 if __name__ == "__main__":
