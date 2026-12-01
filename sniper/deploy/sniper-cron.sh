@@ -329,7 +329,7 @@ if [ -n "$TOKEN" ] && [ $((NOW - LAST)) -ge $((REPORT_EVERY_MIN * 60)) ]; then
     VC="paper-out/vanished-check.txt"
     if [ -f deploy/vanished-check.py ] && grep -q '"sell_nothing"' paper-out/live1/live_trades.jsonl 2>/dev/null && \
        { [ ! -f "$VC" ] || [ -n "$(find "$VC" -mmin +60 2>/dev/null)" ] || [ deploy/vanished-check.py -nt "$VC" ]; }; then
-      timeout 120 python3 -I deploy/vanished-check.py paper-out/live1 > "$VC.tmp" 2>&1 && mv "$VC.tmp" "$VC"
+      timeout 300 python3 -I deploy/vanished-check.py paper-out/live1 > "$VC.tmp" 2>&1 && mv "$VC.tmp" "$VC"
     fi
     if [ -f "$VC" ]; then REPORT="$REPORT=== VANISHED COINS CHECK ($(date -u -r "$VC" '+%m-%d %H:%M') UTC) ==="$'\n'"$(head -40 "$VC")"$'\n\n'; fi
     if [ -f "$BT" ]; then REPORT="$REPORT=== LIVE SETTINGS BACKTEST ($(date -u -r "$BT" '+%m-%d %H:%M') UTC) ==="$'\n'"$(head -20 "$BT")"$'\n\n'; fi

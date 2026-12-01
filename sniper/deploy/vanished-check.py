@@ -21,6 +21,8 @@
 import json
 import os
 import sys
+import time
+import urllib.error
 import urllib.request
 
 RPC = "https://rpc.mainnet.chain.robinhood.com"   # free public node (read-only)
@@ -34,8 +36,17 @@ def rpc(method, params):
     """One JSON-RPC call. The public node refuses Python's default agent."""
     body = json.dumps({"jsonrpc": "2.0", "id": 1, "method": method, "params": params}).encode()
     req = urllib.request.Request(RPC, body, {"Content-Type": "application/json", "User-Agent": "curl/8.5.0"})
-    with urllib.request.urlopen(req, timeout=20) as r:
-        out = json.loads(r.read())
+    # The free node rate-limits (HTTP 429): pace every call, back off and retry.
+    for attempt in range(6):
+        time.sleep(0.25)
+        try:
+            with urllib.request.urlopen(req, timeout=20) as r:
+                out = json.loads(r.read())
+            break
+        except urllib.error.HTTPError as e:
+            if e.code != 429 or attempt == 5:
+                raise
+            time.sleep(2 * (attempt + 1))
     if "error" in out:
         raise RuntimeError(str(out["error"])[:120])
     return out["result"]
