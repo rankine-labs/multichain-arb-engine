@@ -644,7 +644,7 @@ pub fn note_rush(hist: &mut VecDeque<u64>, block: u64, window: u64) {
 /// One hour in blocks (for the skip-first-rush window).
 pub const HOUR_BLOCKS: u64 = (3600.0 / BLOCK_SECS) as u64;
 
-pub const SKIP_REASONS: [&str; 14] = [
+pub const SKIP_REASONS: [&str; 15] = [
     "blocked token",
     "pool too young",
     "pool age unknown",
@@ -652,6 +652,7 @@ pub const SKIP_REASONS: [&str; 14] = [
     "blocked creator",
     "coin cooling off",
     "stop-loss cooldown",
+    "repeat-buy limit",
     "unsafe hook",
     "unknown v4 pool",
     "no sell history",
@@ -974,6 +975,16 @@ pub fn sl_cooling(venue: &Venue, last_sl: Option<u64>, now: u64, cool: Duration)
     matches!(venue, Venue::V3 { .. }) && !cool.is_zero() && last_sl.is_some_and(|t| now.saturating_sub(t) < cool.as_secs())
 }
 
+/// How many of `times` (unix seconds) fall within the last `window`.
+pub fn recent_count(times: &[u64], now: u64, window: Duration) -> usize {
+    times.iter().filter(|t| now.saturating_sub(**t) < window.as_secs()).count()
+}
+
+/// Unix ms of the next UTC midnight (when a stop-streak block ends).
+pub fn next_utc_midnight_ms(now_s: u64) -> u64 {
+    (now_s / 86_400 + 1) * 86_400 * 1000
+}
+
 /// Unix time in seconds.
 fn unix_now() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
@@ -1070,6 +1081,16 @@ pub struct Config {
     /// the trades and no losing day (worst day -$162 -> +$6). On V4 it cost
     /// money (+$1,788 -> +$1,345), so V4 is never cooled.
     pub sl_cool_v3: Duration,
+    /// Stop-streak rule (all venues, main trades): this many stop-losses on
+    /// one coin within `streak_window` blocks the coin until the next UTC
+    /// midnight. 0 = off. SNIPER_COIN_STOPS_MAX / SNIPER_COIN_STOPS_WINDOW_MIN.
+    pub streak_stops: usize,
+    pub streak_window: Duration,
+    /// Repeat-buy limit (all venues, main trades): at most this many buys of
+    /// one coin within `buys_window`. 0 = off.
+    /// SNIPER_COIN_BUYS_MAX / SNIPER_COIN_BUYS_WINDOW_MIN.
+    pub buys_max: usize,
+    pub buys_window: Duration,
     /// At start, look back this many minutes for pool creations (pools
     /// older than this count as old enough).
     pub age_backfill_min: f64,
@@ -1199,6 +1220,10 @@ impl Config {
             cut_loss_usd: f("SNIPER_COIN_CUT_USD", 15.0),
             cut_window: Duration::from_secs_f64(f("SNIPER_COIN_CUT_HOURS", 6.0) * 3600.0),
             sl_cool_v3: Duration::from_secs_f64(f("SNIPER_SL_COOL_SECS_V3", 0.0).max(0.0)),
+            streak_stops: f("SNIPER_COIN_STOPS_MAX", 0.0).max(0.0) as usize,
+            streak_window: Duration::from_secs_f64(f("SNIPER_COIN_STOPS_WINDOW_MIN", 30.0).max(1.0) * 60.0),
+            buys_max: f("SNIPER_COIN_BUYS_MAX", 0.0).max(0.0) as usize,
+            buys_window: Duration::from_secs_f64(f("SNIPER_COIN_BUYS_WINDOW_MIN", 30.0).max(1.0) * 60.0),
             age_backfill_min: f("SNIPER_AGE_BACKFILL_MIN", 15.0),
             max_rise_pct: f("SNIPER_MAX_RISE_PCT", 8.0),
             tp: f("SNIPER_TP_PCT", 5.0) / 100.0,
@@ -1492,7 +1517,7 @@ pub fn run(cfg: Config) -> Result<(), String> {
     write(
         &mut f_meta,
         json!({"event": "start", "wall_ms": wall_ms, "usd": cfg.usd, "sizing": "auto", "max_usd": cfg.max_usd, "max_positions": cfg.max_positions, "max_total_usd": cfg.max_total_usd, "sizes": cfg.sizes,
-               "min_sells": cfg.min_sells, "min_pool_age_s": cfg.min_pool_age_s, "coin_cut_usd": cfg.cut_loss_usd, "coin_cut_hours": cfg.cut_window.as_secs_f64() / 3600.0, "sl_cool_v3_s": cfg.sl_cool_v3.as_secs_f64(), "max_rise_pct": cfg.max_rise_pct, "tp": cfg.tp, "sl": cfg.sl, "hold_s": cfg.hold.as_secs_f64(),
+               "min_sells": cfg.min_sells, "min_pool_age_s": cfg.min_pool_age_s, "coin_cut_usd": cfg.cut_loss_usd, "coin_cut_hours": cfg.cut_window.as_secs_f64() / 3600.0, "sl_cool_v3_s": cfg.sl_cool_v3.as_secs_f64(), "coin_stops_max": cfg.streak_stops, "coin_stops_window_min": cfg.streak_window.as_secs_f64() / 60.0, "coin_buys_max": cfg.buys_max, "coin_buys_window_min": cfg.buys_window.as_secs_f64() / 60.0, "max_rise_pct": cfg.max_rise_pct, "tp": cfg.tp, "sl": cfg.sl, "hold_s": cfg.hold.as_secs_f64(),
                "rush_buys": cfg.rules.buys, "window_blocks": cfg.rules.window_blocks, "rise_pct": cfg.rules.rise_pct,
                "node": crate::probe::redact(&cfg.http), "push": cfg.wss.as_deref().map(crate::probe::redact), "eth_usd": eth, "late_blocks": cfg.late_blocks,
                "venues": venue_names, "v4_lookup": cfg.v4_lookup}),
@@ -1581,11 +1606,12 @@ pub fn run(cfg: Config) -> Result<(), String> {
     if std::env::var("SNIPER_MODE").map(|m| m.trim().eq_ignore_ascii_case("live")).unwrap_or(false) {
         let mut lt = crate::livetrade::LiveTrader::from_env(&cfg.http, &cfg.out)?;
         eprintln!("LIVE MODE ON: wallet {} | ${:.2} a trade | daily loss cap ${:.2} | {}", lt.address(), lt.gate.max_trade_usd, lt.gate.max_day_loss_usd, lt.status());
-        if lt.open.is_some() {
-            // Left over from a crash or restart: sell it before anything else.
-            match lt.sell("leftover after restart", true, None, eth) {
+        // Left over from a crash or restart: sell them before anything else.
+        let leftover: Vec<String> = lt.opens.iter().map(|p| p.pool.clone()).collect();
+        for pool in leftover {
+            match lt.sell(&pool, "leftover after restart", true, None, eth) {
                 Ok(n) => eprintln!("LIVE: leftover position sold, real ${n:+.2}"),
-                Err(e) => eprintln!("LIVE: leftover position NOT sold ({e}); new live buys stay blocked until it is"),
+                Err(e) => eprintln!("LIVE: leftover position NOT sold ({e}); it keeps a live slot until it is"),
             }
         }
         live = Some(lt);
@@ -1775,6 +1801,15 @@ pub fn run(cfg: Config) -> Result<(), String> {
     let mut coin_hist = load_coin_history(&cfg.out, cfg.cut_window);
     // Stop-loss cooldown: coin -> unix seconds of its last main-trade stop-loss.
     let mut last_sl: HashMap<String, u64> = HashMap::new();
+    // Per-coin protection: recent stop-loss and buy times (main trades).
+    let mut stop_times: HashMap<String, Vec<u64>> = HashMap::new();
+    let mut buy_times: HashMap<String, Vec<u64>> = HashMap::new();
+    if cfg.streak_stops > 0 {
+        eprintln!("paper: stop-streak rule on: {} stop-losses on a coin within {:.0} min block it until UTC midnight", cfg.streak_stops, cfg.streak_window.as_secs_f64() / 60.0);
+    }
+    if cfg.buys_max > 0 {
+        eprintln!("paper: repeat-buy limit on: at most {} buys of a coin per {:.0} min", cfg.buys_max, cfg.buys_window.as_secs_f64() / 60.0);
+    }
     if !cfg.sl_cool_v3.is_zero() {
         eprintln!("paper: stop-loss cooldown on: V3 coins skipped for {:.0} min after a stop-loss", cfg.sl_cool_v3.as_secs_f64() / 60.0);
     }
@@ -2333,7 +2368,23 @@ pub fn run(cfg: Config) -> Result<(), String> {
                         // Coin cooling-off history: every closed trade, young or main.
                         coin_hist.entry(p.info.token.to_ascii_lowercase()).or_default().push((unix_now(), net));
                         if reason == "stop_loss" && p.young_age.is_none() {
-                            last_sl.insert(p.info.token.to_ascii_lowercase(), unix_now());
+                            let k = p.info.token.to_ascii_lowercase();
+                            last_sl.insert(k.clone(), unix_now());
+                            // Stop-streak rule: too many stop-losses on this coin lately.
+                            if cfg.streak_stops > 0 {
+                                let ts = stop_times.entry(k).or_default();
+                                ts.push(unix_now());
+                                ts.retain(|t| unix_now().saturating_sub(*t) < cfg.streak_window.as_secs());
+                                if ts.len() >= cfg.streak_stops {
+                                    let why = format!("stop streak: {} stop-losses in {:.0} min", ts.len(), cfg.streak_window.as_secs_f64() / 60.0);
+                                    if blocklist.add_temp(&p.info.token, &why, next_utc_midnight_ms(unix_now())) {
+                                        eprintln!("paper: BLOCKED {} ({why}) until UTC midnight", p.info.token);
+                                        if let Err(e) = blocklist.save(&block_path) {
+                                            eprintln!("paper: could not save blocklist ({e})");
+                                        }
+                                    }
+                                }
+                            }
                         }
                         let mut row = json!({"pool": p.pool, "token": p.info.token, "base": p.info.base, "venue": vt, "open_block": p.open_block, "close_block": last_block,
                                    "held_s": p.opened.elapsed().as_secs_f64(), "reason": reason, "pool_move_pct": 100.0 * gain,
@@ -2371,9 +2422,13 @@ pub fn run(cfg: Config) -> Result<(), String> {
                         // Live mode: sell the real position that mirrors this
                         // one (young test trades are never mirrored).
                         if let Some(lt) = live.as_mut().filter(|_| live_mirrors(p.young_age.is_some())) {
-                            if lt.open.as_ref().is_some_and(|lp| lp.pool == p.pool) {
-                                if let Err(e) = lt.sell(reason, reason == "stop_loss", Some(net), eth) {
+                            if lt.open_on(&p.pool).is_some() {
+                                if let Err(e) = lt.sell(&p.pool, reason, reason == "stop_loss", Some(net), eth) {
                                     eprintln!("LIVE: sell of {} failed ({e}); will retry as an emergency sell", p.info.token);
+                                    if crate::livetrade::coins_vanished(&e) {
+                                        block(&mut blocklist, &p.info.token, "live: coins vanished from the wallet");
+                                        creators.block(&rpc, &ages, &p.pool, &format!("live: coins vanished on {}", p.info.token));
+                                    }
                                 }
                             }
                         }
@@ -2410,9 +2465,12 @@ pub fn run(cfg: Config) -> Result<(), String> {
                             closed = true;
                             eprintln!("paper: EXIT FAILED {} [{vt}]{} (counted as total loss)", p.info.token, if p.young_age.is_some() { " YOUNG TEST" } else { "" });
                             if let Some(lt) = live.as_mut().filter(|_| live_mirrors(p.young_age.is_some())) {
-                                if lt.open.as_ref().is_some_and(|lp| lp.pool == p.pool) {
-                                    if let Err(e) = lt.sell("exit quote failed", true, Some(-p.usd_in), eth) {
+                                if lt.open_on(&p.pool).is_some() {
+                                    if let Err(e) = lt.sell(&p.pool, "exit quote failed", true, Some(-p.usd_in), eth) {
                                         eprintln!("LIVE: emergency sell of {} failed ({e})", p.info.token);
+                                        if crate::livetrade::coins_vanished(&e) {
+                                            block(&mut blocklist, &p.info.token, "live: coins vanished from the wallet");
+                                        }
                                     }
                                 }
                             }
@@ -2593,6 +2651,15 @@ pub fn run(cfg: Config) -> Result<(), String> {
             if young_age.get().is_none() && sl_cooling(&info.venue, last_sl.get(&info.token.to_ascii_lowercase()).copied(), unix_now(), cfg.sl_cool_v3) {
                 n_filtered += 1;
                 skip(&mut f_sig, format!("stop-loss cooldown ({:.0} min after a stop-loss)", cfg.sl_cool_v3.as_secs_f64() / 60.0))?;
+                continue;
+            }
+            // Repeat-buy limit (main trades, all venues).
+            if young_age.get().is_none()
+                && cfg.buys_max > 0
+                && recent_count(buy_times.get(&info.token.to_ascii_lowercase()).map(|v| v.as_slice()).unwrap_or(&[]), unix_now(), cfg.buys_window) >= cfg.buys_max
+            {
+                n_filtered += 1;
+                skip(&mut f_sig, format!("repeat-buy limit ({} buys in {:.0} min)", cfg.buys_max, cfg.buys_window.as_secs_f64() / 60.0))?;
                 continue;
             }
             if !sells.enough(&r.pool, cfg.min_sells) {
@@ -2780,6 +2847,12 @@ pub fn run(cfg: Config) -> Result<(), String> {
                     }
                     tag_group(&mut line, young_age.get());
                     write(&mut f_sig, line)?;
+                    // Repeat-buy limit: remember when each coin was bought (main trades).
+                    if young_age.get().is_none() {
+                        let ts = buy_times.entry(info.token.to_ascii_lowercase()).or_default();
+                        ts.push(unix_now());
+                        ts.retain(|t| unix_now().saturating_sub(*t) < cfg.buys_window.as_secs().max(1));
+                    }
                     positions.push(Position {
                         pool: r.pool.clone(),
                         info,
@@ -2929,14 +3002,22 @@ pub fn run(cfg: Config) -> Result<(), String> {
             if let Some(lt) = live.as_mut() {
                 // A live position whose paper twin is gone (its sell failed):
                 // keep trying an emergency sell every heartbeat.
-                if let Some(lp) = lt.open.clone() {
-                    // (only a main position can be its twin: young ones are never mirrored)
-                    if !positions.iter().any(|p| p.young_age.is_none() && p.pool == lp.pool) {
-                        match lt.sell("retry after failed sell", true, None, eth) {
-                            Ok(n) => eprintln!("LIVE: retried sell done, real ${n:+.2}"),
-                            Err(e) => eprintln!("LIVE: retried sell failed again ({e})"),
+                // (only a main position can be its twin: young ones are never mirrored)
+                let orphans: Vec<(String, String)> = lt.opens.iter().filter(|lp| !positions.iter().any(|p| p.young_age.is_none() && p.pool == lp.pool)).map(|lp| (lp.pool.clone(), lp.token.clone())).collect();
+                for (pool, token) in orphans {
+                    match lt.sell(&pool, "retry after failed sell", true, None, eth) {
+                        Ok(n) => eprintln!("LIVE: retried sell done, real ${n:+.2}"),
+                        Err(e) => {
+                            eprintln!("LIVE: retried sell failed again ({e})");
+                            if crate::livetrade::coins_vanished(&e) {
+                                block(&mut blocklist, &token, "live: coins vanished from the wallet");
+                                creators.block(&rpc, &ages, &pool, &format!("live: coins vanished on {token}"));
+                            }
                         }
                     }
+                }
+                if let Some(m) = lt.rebalance(eth) {
+                    eprintln!("{m}");
                 }
                 lt.roll_day();
                 eprintln!("{}", lt.status());
@@ -3420,6 +3501,18 @@ mod tests {
     }
 
     #[test]
+    fn per_coin_protection_helpers() {
+        let w = Duration::from_secs(1800);
+        // Only times inside the window count.
+        assert_eq!(recent_count(&[1000, 2000, 2900], 2700, w), 3);
+        assert_eq!(recent_count(&[1000, 2000, 2900], 3500, w), 2); // 1000 is 2500 s old
+        assert_eq!(recent_count(&[], 3000, w), 0);
+        // A stop-streak block lasts until the next UTC midnight.
+        assert_eq!(next_utc_midnight_ms(86_400 * 5 + 10), 86_400 * 6 * 1000);
+        assert_eq!(next_utc_midnight_ms(86_400 * 5), 86_400 * 6 * 1000);
+    }
+
+    #[test]
     fn stop_loss_cooldown_is_v3_only() {
         let v3 = Venue::V3 { fee: 3000 };
         let v2 = Venue::V2 { pair: "0x22".into(), token0: "0xaa".into() };
@@ -3766,7 +3859,7 @@ mod tests {
         // only "busy" is left in the old busy/no-quote bucket
         assert!(r.contains("skipped (busy or no quote) 1 | blocked as unsafe 2"), "{r}");
         assert!(
-            r.contains("skips: blocked token 1 | pool too young 0 | pool age unknown 1 | first rush 0 | blocked creator 0 | coin cooling off 0 | stop-loss cooldown 0 | unsafe hook 1 | unknown v4 pool 1 | no sell history 2 | already jumped 1 | few real buyers 1 | too thin 1 | unsafe 2 | average trade size $37.50"),
+            r.contains("skips: blocked token 1 | pool too young 0 | pool age unknown 1 | first rush 0 | blocked creator 0 | coin cooling off 0 | stop-loss cooldown 0 | repeat-buy limit 0 | unsafe hook 1 | unknown v4 pool 1 | no sell history 2 | already jumped 1 | few real buyers 1 | too thin 1 | unsafe 2 | average trade size $37.50"),
             "{r}"
         );
         let _ = fs::remove_dir_all(&dir);

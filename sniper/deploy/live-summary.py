@@ -67,7 +67,9 @@ def load(out):
         key = (d.get("token") or "").lower()
         if d.get("event") == "buy":
             open_buy[key] = d
-        elif d.get("event") == "sell":
+        elif d.get("event") in ("sell", "sell_nothing") and isinstance(d.get("real_net_usd"), (int, float)):
+            # sell_nothing = the coins were gone at sell time (counted as lost).
+            d.setdefault("reason", "coins gone")
             b = open_buy.pop(key, {})
             opened = (b.get("pos") or {}).get("opened_unix")
             d["_t"] = (opened + float(d.get("held_s") or 0)) if opened else None

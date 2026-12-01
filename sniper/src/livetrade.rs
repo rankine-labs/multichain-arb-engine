@@ -317,6 +317,34 @@ pub fn bases_off_from(get: &dyn Fn(&str) -> Option<String>) -> Vec<String> {
     get("SNIPER_LIVE_BASES_OFF").unwrap_or_default().split(',').map(|s| s.trim().to_ascii_uppercase()).filter(|s| !s.is_empty()).collect()
 }
 
+/// Most live positions allowed at once, whatever the setting says.
+pub const HARD_MAX_OPEN: usize = 3;
+
+/// SNIPER_LIVE_MAX_OPEN (default 1, capped at HARD_MAX_OPEN).
+pub fn max_open_from(get: &dyn Fn(&str) -> Option<String>) -> usize {
+    get("SNIPER_LIVE_MAX_OPEN").and_then(|v| v.trim().parse::<usize>().ok()).unwrap_or(1).clamp(1, HARD_MAX_OPEN)
+}
+
+/// The sell found the wallet holding none of the coin (it vanished: a trap
+/// coin that wipes balances, or similar). The caller blocks the coin and
+/// its creator for good.
+pub fn coins_vanished(err: &str) -> bool {
+    err.contains("wallet holds none of the token")
+}
+
+/// Busy: every live slot is used, or we already hold this coin.
+pub fn slots_busy(opens: &[LivePos], max_open: usize, token: &str) -> bool {
+    opens.len() >= max_open || opens.iter().any(|p| p.token.eq_ignore_ascii_case(token))
+}
+
+/// The open-positions file: a list (new) or a single position (old format).
+pub fn opens_from_json(v: &Value) -> Vec<LivePos> {
+    match v {
+        Value::Array(a) => a.iter().filter_map(LivePos::from_json).collect(),
+        other => LivePos::from_json(other).into_iter().collect(),
+    }
+}
+
 /// Refusal when the pool's payment coin is switched off for live.
 pub fn base_refusal(base: &str, bases_off: &[String]) -> Option<String> {
     bases_off.iter().any(|b| b.eq_ignore_ascii_case(base)).then(|| format!("live trading with {base} is switched off (SNIPER_LIVE_BASES_OFF)"))
@@ -362,7 +390,11 @@ pub struct LiveTrader {
     pub gate: Gate,
     pub ledger: Ledger,
     pub hours: Option<(u32, u32)>,
-    pub open: Option<LivePos>,
+    /// Open live positions (one per pool), oldest first. Up to `max_open`.
+    pub opens: Vec<LivePos>,
+    /// How many live positions may be open at once (SNIPER_LIVE_MAX_OPEN,
+    /// 1..=HARD_MAX_OPEN; default 1 = the old one-at-a-time behaviour).
+    pub max_open: usize,
     pub halted: Option<String>,
     pub fails: u32,
     /// Router, live venues, stale-signal guard.
@@ -373,6 +405,44 @@ pub struct LiveTrader {
     /// Speed log: the rush block and when the bot had its logs in hand, for
     /// the next buy (set by the caller just before buy()).
     pub signal: Option<(u64, Instant)>,
+    /// Auto-balance plain ETH and WETH (SNIPER_LIVE_REBALANCE=1), and when
+    /// it last moved anything (at most once per REBALANCE_EVERY).
+    pub rebalance_on: bool,
+    last_rebalance: Option<Instant>,
+}
+
+/// What the wallet should wrap or unwrap so both payment sides can afford a
+/// trade: plain ETH pays V4 (plus the gas reserve), WETH pays V3.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Rebalance {
+    Nothing,
+    /// ETH -> WETH (WETH.deposit with this much ETH).
+    Wrap(U256),
+    /// WETH -> ETH (WETH.withdraw this much).
+    Unwrap(U256),
+}
+
+/// Smallest gap between rebalances (avoids flip-flopping).
+pub const REBALANCE_EVERY: Duration = Duration::from_secs(600);
+
+/// Plan a rebalance. A side short of `need_*` is topped up to need + 20%,
+/// but only if the other side still keeps its own need afterwards; if not,
+/// nothing moves (the wallet simply holds too little: the low-balance alert
+/// tells the owner).
+pub fn plan_rebalance(eth: U256, weth: U256, need_eth: U256, need_weth: U256) -> Rebalance {
+    let pad = |n: U256| n + n / U256::from(5u64);
+    if eth < need_eth {
+        let mv = pad(need_eth) - eth;
+        if weth >= need_weth + mv {
+            return Rebalance::Unwrap(mv);
+        }
+    } else if weth < need_weth {
+        let mv = pad(need_weth) - weth;
+        if eth >= need_eth + mv {
+            return Rebalance::Wrap(mv);
+        }
+    }
+    Rebalance::Nothing
 }
 
 /// Plain ETH balance of `who` (free function so it can run on a read thread).
@@ -426,15 +496,38 @@ impl LiveTrader {
         sender.start_background(&public);
         let ledger = Ledger::load(&gate.ledger, live::utc_day(SystemTime::now()))?;
         let hours = parse_hours(&std::env::var("SNIPER_LIVE_HOURS").unwrap_or_default())?;
-        Ok(LiveTrader::assemble(sender, gate, ledger, hours, cfg, read_url, out))
+        let mut lt = LiveTrader::assemble(sender, gate, ledger, hours, cfg, read_url, out);
+        lt.max_open = max_open_from(&|k| std::env::var(k).ok());
+        lt.rebalance_on = std::env::var("SNIPER_LIVE_REBALANCE").map(|v| v.trim() == "1").unwrap_or(false);
+        Ok(lt)
     }
 
     /// Put the parts together (also used by tests with a fake node). Loads
     /// a position left open on disk.
     pub fn assemble(sender: Sender, gate: Gate, ledger: Ledger, hours: Option<(u32, u32)>, cfg: LiveCfg, read_url: &str, out: &Path) -> LiveTrader {
         let state_path = out.join("live_open.json");
-        let open = std::fs::read_to_string(&state_path).ok().and_then(|t| serde_json::from_str::<Value>(&t).ok()).and_then(|v| LivePos::from_json(&v));
-        LiveTrader { sender, gate, ledger, hours, open, halted: None, fails: 0, cfg, state_path, log_path: out.join("live_trades.jsonl"), rpc: Rpc::new(read_url), signal: None }
+        let opens = std::fs::read_to_string(&state_path).ok().and_then(|t| serde_json::from_str::<Value>(&t).ok()).map(|v| opens_from_json(&v)).unwrap_or_default();
+        LiveTrader { sender, gate, ledger, hours, opens, max_open: 1, halted: None, fails: 0, cfg, state_path, log_path: out.join("live_trades.jsonl"), rpc: Rpc::new(read_url), signal: None, rebalance_on: false, last_rebalance: None }
+    }
+
+    /// The open position on this pool, if any.
+    pub fn open_on(&self, pool: &str) -> Option<&LivePos> {
+        self.opens.iter().find(|p| p.pool.eq_ignore_ascii_case(pool))
+    }
+
+    /// Add or replace (same pool) a position, then save.
+    fn put(&mut self, pos: LivePos) {
+        match self.opens.iter_mut().find(|p| p.pool.eq_ignore_ascii_case(&pos.pool)) {
+            Some(slot) => *slot = pos,
+            None => self.opens.push(pos),
+        }
+        self.save_open();
+    }
+
+    /// Forget the position on this pool, then save.
+    fn drop_pos(&mut self, pool: &str) {
+        self.opens.retain(|p| !p.pool.eq_ignore_ascii_case(pool));
+        self.save_open();
     }
 
     pub fn address(&self) -> String {
@@ -468,17 +561,16 @@ impl LiveTrader {
     }
 
     fn save_open(&self) {
-        match &self.open {
-            Some(p) => {
-                // Temp file then rename: a crash mid-write can't leave half a file.
-                let tmp = self.state_path.with_extension("tmp");
-                if std::fs::write(&tmp, p.to_json().to_string()).and_then(|_| std::fs::rename(&tmp, &self.state_path)).is_err() {
-                    eprintln!("LIVE: could not save the open position file");
-                }
-            }
-            None => {
-                let _ = std::fs::remove_file(&self.state_path);
-            }
+        if self.opens.is_empty() {
+            let _ = std::fs::remove_file(&self.state_path);
+            return;
+        }
+        // A list of positions. Temp file then rename: a crash mid-write
+        // can't leave half a file.
+        let all = Value::Array(self.opens.iter().map(|p| p.to_json()).collect());
+        let tmp = self.state_path.with_extension("tmp");
+        if std::fs::write(&tmp, all.to_string()).and_then(|_| std::fs::rename(&tmp, &self.state_path)).is_err() {
+            eprintln!("LIVE: could not save the open position file");
         }
     }
 
@@ -559,10 +651,11 @@ impl LiveTrader {
     pub fn refuse(&self, info: &Pool) -> Option<String> {
         refuse_reason(
             self.halted.as_deref(),
-            self.open.is_some(),
+            slots_busy(&self.opens, self.max_open, &info.token),
             liveroute::venue_refusal(&info.venue, info.base, &self.cfg.venues, &self.cfg.router).or_else(|| base_refusal(info.base, &self.cfg.bases_off)),
             in_hours(self.hours, toronto_hour(SystemTime::now())),
-            self.ledger.allows(self.gate.max_trade_usd, self.gate.max_day_loss_usd),
+            // Worst case counts every open position plus this one as lost.
+            self.ledger.allows(self.gate.max_trade_usd * (self.opens.len() + 1) as f64, self.gate.max_day_loss_usd),
         )
     }
 
@@ -662,8 +755,7 @@ impl LiveTrader {
             deadline: now + DEADLINE_SECS,
             sell_base_before: None,
         };
-        self.open = Some(pos.clone());
-        self.save_open();
+        self.put(pos.clone());
         let r = self.run(&txs, "buy");
         pos.buy_hashes = r.txs.iter().map(|(_, h)| h.clone()).collect();
         pos.gas_eth = r.gas_eth;
@@ -687,32 +779,29 @@ impl LiveTrader {
                                 "warning": r.error, "pos": pos.to_json(),
                                 "timing": timing_json(pre_send_ms, &r, signal)}));
                 eprintln!("LIVE: BUY {} [{venue}] ${:.2} of {} -> {} tokens (quote {}, paper {} for ${paper_usd_in:.0})", info.token, self.gate.max_trade_usd, info.base, tokens, quote, paper_tokens);
-                self.open = Some(pos);
-                self.save_open();
+                self.put(pos);
                 Ok(())
             }
             SwapFate::Failed => {
                 self.log(json!({"event": "buy_failed", "venue": venue, "pool": pool, "token": info.token, "error": r.error, "gas_eth": r.gas_eth, "txs": r.txs_json()}));
                 // Proven not filled (only gas was lost, shown in the log line).
-                self.open = None;
-                self.save_open();
+                self.drop_pos(pool);
                 Err(r.error.unwrap_or_else(|| "buy failed".into()))
             }
             SwapFate::Unknown => {
                 // Keep it pending (on disk too) and halted: the sell path
                 // will sell whatever arrives.
                 self.log(json!({"event": "buy_unknown", "venue": venue, "pool": pool, "token": info.token, "error": r.error, "txs": r.txs_json(), "pos": pos.to_json()}));
-                self.open = Some(pos);
-                self.save_open();
+                self.put(pos);
                 Err(r.error.unwrap_or_else(|| "buy fate unknown".into()))
             }
         }
     }
 
-    /// Sell everything of the open position. `emergency` widens the
-    /// allowed slippage (stop loss, failed quote, restart cleanup).
-    pub fn sell(&mut self, reason: &str, emergency: bool, paper_net: Option<f64>, usd_per_eth: f64) -> Result<f64, String> {
-        let Some(mut pos) = self.open.clone() else { return Err("no live position".into()) };
+    /// Sell everything of the open position on `pool`. `emergency` widens
+    /// the allowed slippage (stop loss, failed quote, restart cleanup).
+    pub fn sell(&mut self, pool: &str, reason: &str, emergency: bool, paper_net: Option<f64>, usd_per_eth: f64) -> Result<f64, String> {
+        let Some(mut pos) = self.open_on(pool).cloned() else { return Err("no live position on this pool".into()) };
         let dec = base_dec(&pos.base);
         let native = pos.native();
         let t_sell = Instant::now();
@@ -745,16 +834,14 @@ impl LiveTrader {
             SwapFate::Failed => {
                 pos.gas_eth += r.gas_eth;
                 self.log(json!({"event": "sell_failed", "venue": pos.venue.kind().name(), "token": pos.token, "reason": reason, "error": r.error, "gas_eth": r.gas_eth, "txs": r.txs_json()}));
-                self.open = Some(pos);
-                self.save_open();
+                self.put(pos);
                 return Err(r.error.unwrap_or_else(|| "sell failed".into()));
             }
             SwapFate::Unknown => {
                 pos.gas_eth += r.gas_eth;
                 pos.sell_base_before = Some(base_before);
                 self.log(json!({"event": "sell_unknown", "venue": pos.venue.kind().name(), "token": pos.token, "reason": reason, "error": r.error, "txs": r.txs_json()}));
-                self.open = Some(pos);
-                self.save_open();
+                self.put(pos);
                 return Err(r.error.unwrap_or_else(|| "sell fate unknown".into()));
             }
         }
@@ -776,8 +863,7 @@ impl LiveTrader {
                         "held_s": now_unix().saturating_sub(pos.opened_unix), "day_realized_usd": self.ledger.realized_usd, "warning": r.error,
                         "timing": timing_json(pre_send_ms, &r, None)}));
         eprintln!("LIVE: SELL {} [{}] ({reason}) real ${net:+.2} vs paper {:?} | today ${:+.2}", pos.token, pos.venue.kind().name(), paper_net, self.ledger.realized_usd);
-        self.open = None;
-        self.save_open();
+        self.drop_pos(&pos.pool);
         Ok(net)
     }
 
@@ -794,8 +880,7 @@ impl LiveTrader {
             }
             // Past its deadline the buy can no longer fill: nothing was bought.
             self.log(json!({"event": "buy_never_filled", "token": pos.token, "txs": pos.buy_hashes}));
-            self.open = None;
-            self.save_open();
+            self.drop_pos(&pos.pool);
             return Err("buy never filled (deadline passed)".into());
         }
         let net = match pos.sell_base_before {
@@ -809,14 +894,51 @@ impl LiveTrader {
         self.roll_day();
         self.ledger.record(net);
         self.ledger.save(&self.gate.ledger)?;
-        self.log(json!({"event": "sell_nothing", "token": pos.token, "reason": reason, "measured": pos.sell_base_before.is_some(), "real_net_usd": net, "day_realized_usd": self.ledger.realized_usd}));
-        self.open = None;
-        self.save_open();
+        self.log(json!({"event": "sell_nothing", "venue": pos.venue.kind().name(), "pool": pos.pool, "token": pos.token, "base": pos.base, "reason": reason, "measured": pos.sell_base_before.is_some(), "real_net_usd": net, "day_realized_usd": self.ledger.realized_usd}));
+        self.drop_pos(&pos.pool);
         if pos.sell_base_before.is_some() {
             Ok(net)
         } else {
             Err("wallet holds none of the token (counted as a full loss)".into())
         }
+    }
+
+    /// Auto-balance (heartbeat): if plain ETH or WETH can no longer pay for
+    /// one trade, move some over from the other side with one WETH
+    /// deposit/withdraw. Off unless SNIPER_LIVE_REBALANCE=1; never while
+    /// halted; at most once per REBALANCE_EVERY. Returns a log line when it
+    /// did something.
+    pub fn rebalance(&mut self, usd_per_eth: f64) -> Option<String> {
+        if !self.rebalance_on || self.halted.is_some() || usd_per_eth <= 0.0 || self.opens.iter().any(|p| p.pending) {
+            return None;
+        }
+        if self.last_rebalance.is_some_and(|t| t.elapsed() < REBALANCE_EVERY) {
+            return None;
+        }
+        let eth = self.eth_wei().ok()?;
+        let weth = self.sender.balance(WETH).ok()?;
+        // One trade (+5% for price moves) on each side; ETH also keeps the reserve.
+        let trade = base_amount(self.gate.max_trade_usd * 1.05, usd_per_eth, 18);
+        let reserve = U256::from((MIN_ETH_RESERVE * 1e18) as u128);
+        let plan = plan_rebalance(eth, weth, trade + reserve, trade);
+        let (label, tx) = match plan {
+            Rebalance::Nothing => return None,
+            Rebalance::Wrap(a) => ("wrap ETH -> WETH", LiveTx { label: "wrap ETH -> WETH".into(), to: WETH.into(), data: vec![0xd0, 0xe3, 0x0d, 0xb0], gas: live::GAS_APPROVE, value: a }),
+            Rebalance::Unwrap(a) => {
+                let mut data = vec![0x2e, 0x1a, 0x7d, 0x4d];
+                data.extend_from_slice(&a.to_be_bytes::<32>());
+                ("unwrap WETH -> ETH", LiveTx { label: "unwrap WETH -> ETH".into(), to: WETH.into(), data, gas: live::GAS_APPROVE, value: U256::ZERO })
+            }
+        };
+        self.last_rebalance = Some(Instant::now());
+        let amount = match plan {
+            Rebalance::Wrap(a) | Rebalance::Unwrap(a) => uf(a) / 1e18,
+            Rebalance::Nothing => 0.0,
+        };
+        let r = self.run(&[tx], label);
+        self.log(json!({"event": "rebalance", "what": label, "eth_amount": amount, "eth_before": uf(eth) / 1e18, "weth_before": uf(weth) / 1e18,
+                        "done": r.swap == SwapFate::Done, "error": r.error, "gas_eth": r.gas_eth, "txs": r.txs_json()}));
+        Some(format!("LIVE: {label} {amount:.5} ETH ({})", if r.swap == SwapFate::Done { "done" } else { "NOT done" }))
     }
 
     /// One status line for the heartbeat.
@@ -826,8 +948,8 @@ impl LiveTrader {
             self.ledger.realized_usd,
             self.ledger.trades,
             self.gate.max_day_loss_usd,
-            self.open.as_ref().map(|p| p.token.as_str()).unwrap_or("none"),
-            if self.open.as_ref().is_some_and(|p| p.pending) { " (buy pending)" } else { "" },
+            if self.opens.is_empty() { "none".to_string() } else { self.opens.iter().map(|p| p.token.clone()).collect::<Vec<_>>().join(", ") },
+            if self.opens.iter().any(|p| p.pending) { " (buy pending)" } else { "" },
             self.halted.as_deref().map(|h| format!("HALTED: {h}")).unwrap_or_else(|| "ok".into())
         )
     }
@@ -858,6 +980,47 @@ pub fn wallet_status(read_url: &str) -> Result<String, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rebalance_plan() {
+        // Whole-number units (1 unit = 0.0001 ETH) so the maths is exact.
+        let e = |x: f64| U256::from((x * 1e4).round() as u128) * U256::from(100_000_000_000_000u128);
+        let (need_eth, need_weth) = (e(0.0035), e(0.003));
+        // Plain ETH short, plenty of WETH: unwrap enough for need + 20%.
+        assert_eq!(plan_rebalance(e(0.002), e(0.012), need_eth, need_weth), Rebalance::Unwrap(e(0.0042) - e(0.002)));
+        // WETH short, plenty of ETH: wrap.
+        assert_eq!(plan_rebalance(e(0.012), e(0.001), need_eth, need_weth), Rebalance::Wrap(e(0.0036) - e(0.001)));
+        // Both fine: nothing. Both short (too little money overall): nothing.
+        assert_eq!(plan_rebalance(e(0.01), e(0.01), need_eth, need_weth), Rebalance::Nothing);
+        assert_eq!(plan_rebalance(e(0.002), e(0.004), need_eth, need_weth), Rebalance::Nothing);
+    }
+
+    #[test]
+    fn vanished_coins_are_recognised() {
+        assert!(coins_vanished("wallet holds none of the token (counted as a full loss)"));
+        assert!(!coins_vanished("buy not settled yet (no tokens, its deadline has not passed): waiting"));
+    }
+
+    #[test]
+    fn several_positions_at_once() {
+        // Setting: default 1, capped at 3 whatever is asked.
+        assert_eq!(max_open_from(&|_| None), 1);
+        assert_eq!(max_open_from(&|k| (k == "SNIPER_LIVE_MAX_OPEN").then(|| "3".into())), 3);
+        assert_eq!(max_open_from(&|k| (k == "SNIPER_LIVE_MAX_OPEN").then(|| "9".into())), HARD_MAX_OPEN);
+        // Slots: a second coin fits when 2 are allowed; the same coin never twice.
+        let pos = LivePos { pool: "0xp1".into(), token: "0xAAA".into(), fee: 3000, base_in: U256::from(1u64), tokens: U256::from(1u64),
+                            usd_per_base: 1.0, gas_eth: 0.0, opened_unix: 1, paper_tokens: U256::from(1u64), paper_usd_in: 1.0,
+                            venue: Venue::V3 { fee: 3000 }, base: "WETH".into(), base_addr: WETH.into(), buy_hashes: vec![],
+                            pending: false, deadline: 1, sell_base_before: None };
+        let j = pos.to_json();
+        let one = opens_from_json(&j);
+        assert_eq!(one.len(), 1, "old single-position file still loads");
+        assert_eq!(opens_from_json(&Value::Array(vec![j.clone(), j])).len(), 2, "new list file loads");
+        assert!(!slots_busy(&one, 2, "0xBBB"));
+        assert!(slots_busy(&one, 2, "0xaaa"), "same coin is refused");
+        assert!(slots_busy(&one, 1, "0xBBB"), "one slot, already used");
+        assert!(!slots_busy(&[], 1, "0xBBB"));
+    }
 
     #[test]
     fn payment_coins_can_be_switched_off_for_live() {

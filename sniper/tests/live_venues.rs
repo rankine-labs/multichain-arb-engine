@@ -29,7 +29,7 @@ use ruint::aliases::U256;
 use serde_json::{json, Value};
 use sniper::live::{Gate, Ledger, Sender, Signer};
 use sniper::liveroute::{self, RouterCfg, PERMIT2, UNIVERSAL_ROUTER};
-use sniper::livetrade::{LiveCfg, LivePos, LiveTrader, USDG, WETH};
+use sniper::livetrade::{LiveCfg, LiveTrader, USDG, WETH};
 use sniper::venue::{V4Key, VenueKind, NATIVE_ETH};
 
 const TOKEN: &str = "0x1111111111111111111111111111111111111111";
@@ -275,13 +275,14 @@ fn v4_weth_pool_buy_and_sell_end_to_end() {
     let input = liveroute::v4_swap_input(&key, true, base_in, U256::from(970_000u64), liveroute::UrLayout::Ur20).unwrap();
     assert_eq!(sent[2].1, liveroute::data_execute(&[liveroute::CMD_V4_SWAP], &[input], deadline));
     // Position recorded with what really arrived.
-    let pos = lt.open.clone().unwrap();
+    let pos = lt.opens.first().cloned().unwrap();
     assert_eq!((pos.tokens, pos.base_in, pos.pending), (U256::from(990_000u64), base_in, false));
     let saved: Value = serde_json::from_str(&std::fs::read_to_string(dir.join("live_open.json")).unwrap()).unwrap();
-    assert_eq!(LivePos::from_json(&saved), Some(pos));
+    // Saved as a list of positions (more than one can be open).
+    assert_eq!(sniper::livetrade::opens_from_json(&saved), vec![pos.clone()]);
 
     // Sell: token approvals then router; P&L from the WETH that came back.
-    let net = lt.sell("take_profit", false, Some(1.5), 2500.0).unwrap();
+    let net = lt.sell("0xpoolid", "take_profit", false, Some(1.5), 2500.0).unwrap();
     let sent = c.lock().unwrap().sent.clone();
     assert_eq!(sent.len(), 6);
     assert_eq!(sent[3].0, TOKEN);
@@ -291,7 +292,7 @@ fn v4_weth_pool_buy_and_sell_end_to_end() {
     assert_eq!(sent[5].1, liveroute::data_execute(&[liveroute::CMD_V4_SWAP], &[input], deadline));
     // +0.00008 WETH at $2,500 = +$0.20, minus 6 tx x 0.000001 ETH gas ($0.015).
     assert!((net - (0.2 - 6.0 * 0.000001 * 2500.0)).abs() < 1e-9, "{net}");
-    assert!(lt.open.is_none() && !dir.join("live_open.json").exists());
+    assert!(lt.opens.is_empty() && !dir.join("live_open.json").exists());
     assert!((lt.ledger.realized_usd - net).abs() < 1e-12);
     let log = log_lines(&dir);
     assert_eq!(log[0]["event"], "buy");
@@ -323,8 +324,8 @@ fn v4_native_eth_pool_sends_eth_and_counts_gas_once() {
     assert_eq!(sent.len(), 1, "native ETH: no approvals");
     assert_eq!(sent[0].2, 2_000_000_000_000_000, "exactly the amount swapped is sent");
     // Spent = balance drop minus the gas: exactly 0.002 ETH.
-    assert_eq!(lt.open.as_ref().unwrap().base_in, U256::from(2_000_000_000_000_000u64));
-    let net = lt.sell("hold_timeout", false, None, 2500.0).unwrap();
+    assert_eq!(lt.opens.first().unwrap().base_in, U256::from(2_000_000_000_000_000u64));
+    let net = lt.sell("0xid", "hold_timeout", false, None, 2500.0).unwrap();
     // 1.9 - 2.0 = -0.0001 ETH = -$0.25; gas 4 tx x 0.000001 ETH = -$0.01.
     assert!((net - (-0.25 - 0.01)).abs() < 1e-9, "{net}");
     assert_eq!(c.lock().unwrap().sent[3].2, 0, "selling into ETH sends no ETH");
@@ -352,7 +353,7 @@ fn refusals_happen_before_anything_is_sent() {
     let e = lt.buy("0xid", &v4(NATIVE_ETH, TOKEN, NATIVE_ETH), 2500.0, U256::ZERO, 50.0).unwrap_err();
     assert!(e.contains("gas reserve"), "{e}");
     assert!(c.lock().unwrap().sent.is_empty());
-    assert!(lt.open.is_none() && lt.halted.is_none());
+    assert!(lt.opens.is_empty() && lt.halted.is_none());
 }
 
 #[test]
@@ -370,13 +371,13 @@ fn unanswered_swap_leaves_a_pending_position_and_halts() {
     let e = lt.buy("0xid", &pool, 2500.0, U256::ZERO, 50.0).unwrap_err();
     assert!(e.contains("send refused after 2 of 3"), "{e}");
     assert!(lt.halted.as_deref().unwrap_or("").contains("fate unknown"));
-    let pos = lt.open.clone().expect("pending position kept");
+    let pos = lt.opens.first().cloned().expect("pending position kept");
     assert!(pos.pending && pos.buy_hashes.len() == 3, "{pos:?}");
     assert!(dir.join("live_open.json").exists(), "on disk too, for a restart");
     // No tokens yet and the deadline has not passed: keep waiting, keep it.
-    let e = lt.sell("retry after failed sell", true, None, 2500.0).unwrap_err();
+    let e = lt.sell("0xid", "retry after failed sell", true, None, 2500.0).unwrap_err();
     assert!(e.contains("not settled yet"), "{e}");
-    assert!(lt.open.is_some());
+    assert!(!lt.opens.is_empty());
     // New buys are blocked.
     assert!(lt.refuse(&pool).unwrap().contains("halted"));
     // The tokens show up late: the next retry sells them.
@@ -387,8 +388,8 @@ fn unanswered_swap_leaves_a_pending_position_and_halts() {
         ch.quotes = vec![U256::from(2_000_000_000_000_000u64)];
         ch.effects = vec![vec![(TOKEN.into(), -1_000), (WETH.into(), 1_000_000_000_000_000)]];
     }
-    lt.sell("retry after failed sell", true, None, 2500.0).unwrap();
-    assert!(lt.open.is_none());
+    lt.sell("0xid", "retry after failed sell", true, None, 2500.0).unwrap();
+    assert!(lt.opens.is_empty());
 }
 
 #[test]
