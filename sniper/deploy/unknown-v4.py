@@ -67,7 +67,12 @@ def main():
     head = int(rpc("eth_blockNumber", []), 16)
     for pid, n in rushes.most_common(12):
         try:
-            logs = rpc("eth_getLogs", [{"address": PM, "fromBlock": "0x0", "toBlock": hex(head), "topics": [INIT, pid]}])
+            # The free node allows 10M blocks per query: walk back from now.
+            logs, hi = [], head
+            while hi > 0 and not logs:
+                lo = max(0, hi - 9_999_999)
+                logs = rpc("eth_getLogs", [{"address": PM, "fromBlock": hex(lo), "toBlock": hex(hi), "topics": [INIT, pid]}])
+                hi = lo - 1
         except Exception as e:
             print(f"  {pid[:14]} {n:4d} rushes: lookup failed ({e})")
             verdict["lookup failed"] += n
