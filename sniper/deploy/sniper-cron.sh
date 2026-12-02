@@ -347,6 +347,12 @@ if [ -n "$TOKEN" ] && [ $((NOW - LAST)) -ge $((REPORT_EVERY_MIN * 60)) ]; then
       timeout 300 nice python3 -I deploy/paper-insights.py paper-out/live1 > "$PI.tmp" 2>&1 && mv "$PI.tmp" "$PI"
     fi
     if [ -f "$PI" ]; then REPORT="$REPORT=== PAPER INSIGHTS ($(date -u -r "$PI" '+%m-%d %H:%M') UTC) ==="$'\n'"$(head -70 "$PI")"$'\n\n'; fi
+    # Read-only, once a day: are "unknown v4 pool" skips tradable pools?
+    UV="paper-out/unknown-v4.txt"
+    if [ -f deploy/unknown-v4.py ] && { [ ! -f "$UV" ] || [ -n "$(find "$UV" -mmin +1440 2>/dev/null)" ] || [ deploy/unknown-v4.py -nt "$UV" ]; }; then
+      timeout 400 nice python3 -I deploy/unknown-v4.py paper-out/live1 > "$UV.tmp" 2>&1; mv "$UV.tmp" "$UV"
+    fi
+    if [ -f "$UV" ]; then REPORT="$REPORT=== UNKNOWN V4 POOLS ($(date -u -r "$UV" '+%m-%d %H:%M') UTC) ==="$'\n'"$(head -16 "$UV")"$'\n\n'; fi
     if [ -f "$BT" ]; then REPORT="$REPORT=== LIVE SETTINGS BACKTEST ($(date -u -r "$BT" '+%m-%d %H:%M') UTC) ==="$'\n'"$(head -20 "$BT")"$'\n\n'; fi
     REMOTE="$(kv "$CONF" REMOTE_REPORT)"; [ -n "$REMOTE" ] || REMOTE="$(kv "$RUN" SNIPER_REMOTE_REPORT)"
     if [ -n "$REMOTE" ]; then

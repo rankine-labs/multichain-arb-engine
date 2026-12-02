@@ -157,6 +157,20 @@ def main():
                   nth: ["1st", "2nd-3rd", "4th-6th", "7th-10th", "11th+"]}[tab])
     if have_shadow:
         print(f"stop-loss level, approx (same {have_shadow} trades): " + " | ".join(f"{x}%: {v:+.2f}" for x, v in stops.items()))
+    # Take-profit study (after_exit.jsonl, recorded from Dec 3): after a
+    # take-profit sale, how high did the chart go within one more hold period?
+    tp = [r for r in rows(os.path.join(out, "after_exit.jsonl")) if r.get("group") == "main" and r.get("reason") == "take_profit"]
+    if tp:
+        n = len(tp)
+        line = " | ".join(f"+{x}%: {100 * sum(r['peak_after_pct'] >= x for r in tp) / n:.0f}%" for x in (10, 15, 20, 30))
+        back = 100 * sum(r["trough_after_pct"] <= 0 for r in tp) / n
+        print(f"after a take-profit ({n} sales), chart went on to reach {line}; fell back below entry {back:.0f}%")
+    pk = [t for t in trades if isinstance(t.get("peak_pct"), (int, float))]
+    if pk:
+        sl = [t for t in pk if t.get("reason") == "stop_loss"]
+        if sl:
+            print(f"stop-loss trades ({len(sl)}): {100 * sum(t['peak_pct'] >= 3 for t in sl) / len(sl):.0f}% were up 3%+ first, "
+                  f"{100 * sum(t['peak_pct'] >= 5 for t in sl) / len(sl):.0f}% up 5%+ first")
     print("signals skipped (main group), top reasons: " + ", ".join(f"{k} {v}" for k, v in skips.most_common(10)))
 
 

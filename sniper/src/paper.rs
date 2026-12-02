@@ -736,6 +736,26 @@ pub struct Position {
     /// Young-pool test group: Some(pool age in seconds at the rush) for a
     /// young test position, None for a normal (main) one.
     pub young_age: Option<f64>,
+    /// Take-profit study: highest and lowest chart move (fraction vs entry)
+    /// seen while the position was open.
+    pub peak: f64,
+    pub trough: f64,
+}
+
+/// Take-profit study: after a position closes, keep watching its chart for
+/// one more hold period to see how much higher (or lower) it went. Written
+/// to after_exit.jsonl (measure only, never trades).
+#[derive(Clone, Debug)]
+pub struct AfterWatch {
+    pub pool: String,
+    pub open_block: u64,
+    pub entry_price: f64,
+    pub reason: String,
+    pub exit_gain: f64,
+    pub until: Instant,
+    pub peak: f64,
+    pub trough: f64,
+    pub young: bool,
 }
 
 /// Tighter stop losses studied without trading on them (chart drop, as a
@@ -1515,6 +1535,9 @@ pub fn run(cfg: Config) -> Result<(), String> {
     fs::create_dir_all(&cfg.out).map_err(|e| e.to_string())?;
     let open = |n: &str| OpenOptions::new().create(true).append(true).open(cfg.out.join(n)).map(BufWriter::new).map_err(|e| e.to_string());
     let (mut f_trades, mut f_sig, mut f_meta) = (open("paper_trades.jsonl")?, open("signals.jsonl")?, open("meta.jsonl")?);
+    // Take-profit study rows (AfterWatch), measure only.
+    let mut f_after = open("after_exit.jsonl")?;
+    let mut after: Vec<AfterWatch> = Vec::new();
     let write = |f: &mut BufWriter<std::fs::File>, v: Value| -> Result<(), String> {
         serde_json::to_writer(&mut *f, &v).map_err(|e| e.to_string())?;
         f.write_all(b"\n").map_err(|e| e.to_string())?;
@@ -2339,6 +2362,24 @@ pub fn run(cfg: Config) -> Result<(), String> {
             }
         }
 
+        // ---- take-profit study: watch closed trades' charts a while longer ----
+        let mut ai = 0;
+        while ai < after.len() {
+            let a = &mut after[ai];
+            if let Some(px) = det.last_price(&a.pool) {
+                let g = px / a.entry_price - 1.0;
+                a.peak = a.peak.max(g);
+                a.trough = a.trough.min(g);
+            }
+            if Instant::now() >= a.until {
+                let a = after.remove(ai);
+                write(&mut f_after, json!({"pool": a.pool, "open_block": a.open_block, "reason": a.reason, "group": if a.young { "young" } else { "main" },
+                                           "exit_pct": 100.0 * a.exit_gain, "peak_after_pct": 100.0 * a.peak, "trough_after_pct": 100.0 * a.trough}))?;
+            } else {
+                ai += 1;
+            }
+        }
+
         // ---- manage the open positions ----
         let mut pi = 0;
         while pi < positions.len() {
@@ -2361,6 +2402,8 @@ pub fn run(cfg: Config) -> Result<(), String> {
             let p = positions[pi].clone();
             let price = det.last_price(&p.pool).unwrap_or(p.entry_price);
             let gain = price / p.entry_price - 1.0;
+            positions[pi].peak = positions[pi].peak.max(gain);
+            positions[pi].trough = positions[pi].trough.min(gain);
             let vt = p.info.venue_name();
             // The chart only decides WHEN to ask; the real sale quote decides.
             let new_shadow = SHADOW_STOPS.iter().enumerate().any(|(i, lv)| gain <= -lv && p.shadow[i].is_none());
@@ -2420,6 +2463,7 @@ pub fn run(cfg: Config) -> Result<(), String> {
                         }
                         let mut row = json!({"pool": p.pool, "token": p.info.token, "base": p.info.base, "venue": vt, "open_block": p.open_block, "close_block": last_block,
                                    "held_s": p.opened.elapsed().as_secs_f64(), "reason": reason, "pool_move_pct": 100.0 * gain,
+                                   "peak_pct": 100.0 * p.peak.max(gain), "trough_pct": 100.0 * p.trough.min(gain),
                                    "pre_flow": {"buys": p.pre_flow.0, "sells": p.pre_flow.1}, "early": p.early,
                                    "shadow_sl": SHADOW_STOPS.iter().zip(&p.shadow).map(|(lv, v)| (format!("{:.0}", lv * 100.0), json!(v))).collect::<serde_json::Map<_, _>>(),
                                    "usd_in": p.usd_in, "gross_usd": gross, "gas_usd": gross - net, "net_usd": net,
@@ -2427,6 +2471,8 @@ pub fn run(cfg: Config) -> Result<(), String> {
                                    "wall_ms": SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0)});
                         tag_group(&mut row, p.young_age);
                         write(&mut f_trades, row)?;
+                        after.push(AfterWatch { pool: p.pool.clone(), open_block: p.open_block, entry_price: p.entry_price, reason: reason.to_string(),
+                                                exit_gain: gain, until: Instant::now() + cfg.hold, peak: gain, trough: gain, young: p.young_age.is_some() });
                         // Size study: sell the same trade at every other size, right now.
                         let mut ladder = Vec::new();
                         for (usd, b_in, toks) in &p.ladder {
@@ -2924,6 +2970,8 @@ pub fn run(cfg: Config) -> Result<(), String> {
                         pre_flow: det.flow(&r.pool, r.block.saturating_sub(PRE_FLOW_BLOCKS)),
                         early: None,
                         young_age: young_age.get(),
+                        peak: 0.0,
+                        trough: 0.0,
                     });
                 }
                 other => {

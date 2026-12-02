@@ -69,7 +69,7 @@ def load(dirs, days):
     return out
 
 
-def replay(trades, size, max_open, cap, streak=0, buys_max=0, streak_win=1800):
+def replay(trades, size, max_open, cap, streak=0, buys_max=0, streak_win=1800, day_max=0, flow_max=0.0):
     """Replay with the live rules. streak = stop-losses in 30 min that block a
     coin till UTC midnight (0 = off); buys_max = max buys of a coin per 30 min
     (0 = off). Returns (kept trades with scaled net, skip counts)."""
@@ -99,6 +99,15 @@ def replay(trades, size, max_open, cap, streak=0, buys_max=0, streak_win=1800):
             continue
         if t.get("venue") == "v3" and coin in last_v3_stop and now - last_v3_stop[coin] < V3_COOL_S:
             skips["v3 cooldown"] += 1
+            continue
+        # Per-coin daily limit (Toronto day): at most day_max trades.
+        if day_max and len([b for b in buys[coin] if int((b - 5 * 3600) // 86400) == int((now - 5 * 3600) // 86400)]) >= day_max:
+            skips["coin day limit"] += 1
+            continue
+        # Rush already one-sided: buyers >= flow_max x sellers before entry.
+        pf = t.get("pre_flow") or {}
+        if flow_max and (pf.get("buys") or 0) >= flow_max * max(pf.get("sells") or 0, 1):
+            skips["one-sided rush"] += 1
             continue
         if buys_max and len([b for b in buys[coin] if now - b < 1800]) >= buys_max:
             skips["repeat-buy limit"] += 1
@@ -162,7 +171,15 @@ def main():
     # Stop-streak: N stop-losses on a coin within W minutes -> blocked till
     # UTC midnight. V3 already waits 10 min after each stop, so short windows
     # rarely fire on V3.
-    for streak in (3, 4):
+    # Live today: 4 stops in 60 min. Cuts tested on top of it.
+    live = dict(streak=4, streak_win=3600)
+    print(line("LIVE NOW (4 stops/60m)", *replay(trades, size, 1, 15, **live)))
+    for dm in (6, 10, 15):
+        print(line(f"+ max {dm} trades/coin/day", *replay(trades, size, 1, 15, day_max=dm, **live)))
+    for fm in (3, 4, 6):
+        print(line(f"+ skip buyers >= {fm}x sellers", *replay(trades, size, 1, 15, flow_max=fm, **live)))
+    print(line("+ both (10/day, 4x)", *replay(trades, size, 1, 15, day_max=10, flow_max=4, **live)))
+    for streak in ():
         for win in (30, 60, 90):
             print(line(f"{streak} stops in {win}m", *replay(trades, size, 1, 15, streak=streak, streak_win=win * 60)))
 
