@@ -340,6 +340,13 @@ if [ -n "$TOKEN" ] && [ $((NOW - LAST)) -ge $((REPORT_EVERY_MIN * 60)) ]; then
       timeout 300 nice python3 -I deploy/live-gap.py paper-out/live1 > "$LG.tmp" 2>&1 && mv "$LG.tmp" "$LG"
     fi
     if [ -f "$LG" ]; then REPORT="$REPORT=== LIVE GAP ($(date -u -r "$LG" '+%m-%d %H:%M') UTC) ==="$'\n'"$(head -45 "$LG")"$'\n\n'; fi
+    # Read-only: where paper makes/loses money (slices). Every 6 h, cached.
+    PI="paper-out/paper-insights.txt"
+    if [ -f deploy/paper-insights.py ] && [ -f paper-out/live1/paper_trades.jsonl ] && \
+       { [ ! -f "$PI" ] || [ -n "$(find "$PI" -mmin +360 2>/dev/null)" ] || [ deploy/paper-insights.py -nt "$PI" ]; }; then
+      timeout 300 nice python3 -I deploy/paper-insights.py paper-out/live1 > "$PI.tmp" 2>&1 && mv "$PI.tmp" "$PI"
+    fi
+    if [ -f "$PI" ]; then REPORT="$REPORT=== PAPER INSIGHTS ($(date -u -r "$PI" '+%m-%d %H:%M') UTC) ==="$'\n'"$(head -70 "$PI")"$'\n\n'; fi
     if [ -f "$BT" ]; then REPORT="$REPORT=== LIVE SETTINGS BACKTEST ($(date -u -r "$BT" '+%m-%d %H:%M') UTC) ==="$'\n'"$(head -20 "$BT")"$'\n\n'; fi
     REMOTE="$(kv "$CONF" REMOTE_REPORT)"; [ -n "$REMOTE" ] || REMOTE="$(kv "$RUN" SNIPER_REMOTE_REPORT)"
     if [ -n "$REMOTE" ]; then
