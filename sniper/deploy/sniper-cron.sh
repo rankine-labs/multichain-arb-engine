@@ -332,6 +332,14 @@ if [ -n "$TOKEN" ] && [ $((NOW - LAST)) -ge $((REPORT_EVERY_MIN * 60)) ]; then
       timeout 300 python3 -I deploy/vanished-check.py paper-out/live1 > "$VC.tmp" 2>&1 && mv "$VC.tmp" "$VC"
     fi
     if [ -f "$VC" ]; then REPORT="$REPORT=== VANISHED COINS CHECK ($(date -u -r "$VC" '+%m-%d %H:%M') UTC) ==="$'\n'"$(head -40 "$VC")"$'\n\n'; fi
+    # Read-only: paper-twin trades split by what live did (bought / refused
+    # and why / never saw). Re-run at most every 2 h; cached in a file.
+    LG="paper-out/live-gap.txt"
+    if [ -f deploy/live-gap.py ] && [ -f paper-out/live1/paper_trades.jsonl ] && \
+       { [ ! -f "$LG" ] || [ -n "$(find "$LG" -mmin +120 2>/dev/null)" ] || [ deploy/live-gap.py -nt "$LG" ]; }; then
+      timeout 300 nice python3 -I deploy/live-gap.py paper-out/live1 > "$LG.tmp" 2>&1 && mv "$LG.tmp" "$LG"
+    fi
+    if [ -f "$LG" ]; then REPORT="$REPORT=== LIVE GAP ($(date -u -r "$LG" '+%m-%d %H:%M') UTC) ==="$'\n'"$(head -45 "$LG")"$'\n\n'; fi
     if [ -f "$BT" ]; then REPORT="$REPORT=== LIVE SETTINGS BACKTEST ($(date -u -r "$BT" '+%m-%d %H:%M') UTC) ==="$'\n'"$(head -20 "$BT")"$'\n\n'; fi
     REMOTE="$(kv "$CONF" REMOTE_REPORT)"; [ -n "$REMOTE" ] || REMOTE="$(kv "$RUN" SNIPER_REMOTE_REPORT)"
     if [ -n "$REMOTE" ]; then
