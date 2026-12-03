@@ -328,7 +328,7 @@ if [ -n "$TOKEN" ] && [ $((NOW - LAST)) -ge $((REPORT_EVERY_MIN * 60)) ]; then
     if [ -f "$VC" ]; then REPORT="$REPORT=== VANISHED COINS CHECK ($(date -u -r "$VC" '+%m-%d %H:%M') UTC) ==="$'\n'"$(head -40 "$VC")"$'\n\n'; fi
     if [ -f "$LG" ]; then REPORT="$REPORT=== LIVE GAP ($(date -u -r "$LG" '+%m-%d %H:%M') UTC) ==="$'\n'"$(head -45 "$LG")"$'\n\n'; fi
     if [ -f "$PI" ]; then REPORT="$REPORT=== PAPER INSIGHTS ($(date -u -r "$PI" '+%m-%d %H:%M') UTC) ==="$'\n'"$(head -70 "$PI")"$'\n\n'; fi
-    if [ -f "$UV" ]; then REPORT="$REPORT=== UNKNOWN V4 POOLS ($(date -u -r "$UV" '+%m-%d %H:%M') UTC) ==="$'\n'"$(head -16 "$UV")"$'\n\n'; fi
+    if [ -f "$UV" ]; then REPORT="$REPORT=== UNKNOWN V4 POOLS ($(date -u -r "$UV" '+%m-%d %H:%M') UTC) ==="$'\n'"$(head -16 "$UV")"$'\n'"key catch-up: $(cat paper-out/v4-catchup.stamp 2>/dev/null || echo 'not run yet') | $(tail -1 v4-catchup.log 2>/dev/null | cut -c1-140)"$'\n\n'; fi
     if [ -f "$BT" ]; then REPORT="$REPORT=== LIVE SETTINGS BACKTEST ($(date -u -r "$BT" '+%m-%d %H:%M') UTC) ==="$'\n'"$(head -20 "$BT")"$'\n\n'; fi
     REMOTE="$(kv "$CONF" REMOTE_REPORT)"; [ -n "$REMOTE" ] || REMOTE="$(kv "$RUN" SNIPER_REMOTE_REPORT)"
     if [ -n "$REMOTE" ]; then

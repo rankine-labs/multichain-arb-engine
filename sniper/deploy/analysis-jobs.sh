@@ -31,5 +31,12 @@ fi
 if grep -q '"sell_nothing"' "$L1/live_trades.jsonl" 2>/dev/null; then
   stale paper-out/vanished-check.txt 60 deploy/vanished-check.py && run deploy/vanished-check.py paper-out/vanished-check.txt 300
 fi
+# V4 pool keys catch-up (pools created since the last read), hourly, on the
+# free public node (read-only). The running bot re-reads the file every
+# 10 min. Result line goes to v4-catchup.log; the report shows its tail.
+if [ -f deploy/v4-history.py ] && [ -f paper-out/v4_history_progress.json ] && stale paper-out/v4-catchup.stamp 60 deploy/v4-history.py; then
+  SNIPER_RHC_HTTP="https://rpc.mainnet.chain.robinhood.com" timeout 900 nice python3 deploy/v4-history.py paper-out > /dev/null 2>> v4-catchup.log \
+    && echo "ok $(date -u '+%m-%d %H:%M')" > paper-out/v4-catchup.stamp || echo "FAILED $(date -u '+%m-%d %H:%M')" > paper-out/v4-catchup.stamp
+fi
 stale paper-out/unknown-v4.txt 1440 deploy/unknown-v4.py && run deploy/unknown-v4.py paper-out/unknown-v4.txt 900
 exit 0

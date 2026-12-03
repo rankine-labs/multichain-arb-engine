@@ -1636,8 +1636,10 @@ pub fn run(cfg: Config) -> Result<(), String> {
     // Plus every V4 pool from the chain's history (deploy/v4-history.py
     // writes paper-out/v4_pool_keys.json, shared by all runs). Each key is
     // re-checked against its id on load. Old pools stop being "unknown".
-    if let Some(shared) = cfg.out.parent().map(|p| p.join(venue::V4Keys::FILE)) {
-        match venue::V4Keys::load(&shared) {
+    let shared_keys = cfg.out.parent().map(|p| p.join(venue::V4Keys::FILE));
+    let mut keys_reload = Instant::now();
+    if let Some(shared) = &shared_keys {
+        match venue::V4Keys::load(shared) {
             Ok(k) => eprintln!("paper: {} V4 pool keys added from the history read", v4keys.merge(k)),
             Err(e) => eprintln!("paper: shared V4 pool keys not loaded ({e})"),
         }
@@ -2337,6 +2339,19 @@ pub fn run(cfg: Config) -> Result<(), String> {
                     write(f, json!({"ev": "stats", "t": w.now_ms(), "ws": w.json(), "merge": merge.json()}))?;
                 }
                 ws_stats_at = Instant::now();
+            }
+        }
+
+        // ---- V4 pool keys: re-read the shared history file every 10 min
+        // (deploy/analysis-jobs.sh refreshes it hourly), so pools created
+        // since this process started stop being "unknown v4 pool". ----
+        if keys_reload.elapsed() >= Duration::from_secs(600) {
+            keys_reload = Instant::now();
+            if let Some(Ok(k)) = shared_keys.as_ref().map(|p| venue::V4Keys::load(p)) {
+                let n = v4keys.merge(k);
+                if n > 0 {
+                    eprintln!("paper: {n} new V4 pool keys from the history read");
+                }
             }
         }
 

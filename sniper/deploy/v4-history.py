@@ -53,7 +53,8 @@ def rpc(method, params):
     global calls
     calls += 1
     body = json.dumps({"jsonrpc": "2.0", "id": 1, "method": method, "params": params}).encode()
-    req = urllib.request.Request(RPC, body, {"Content-Type": "application/json"})
+    # A curl-like agent: the free public node refuses Python's default one.
+    req = urllib.request.Request(RPC, body, {"Content-Type": "application/json", "User-Agent": "curl/8.5.0"})
     try:
         with urllib.request.urlopen(req, timeout=60) as r:
             v = json.loads(r.read())
