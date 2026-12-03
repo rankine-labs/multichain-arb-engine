@@ -89,7 +89,7 @@ def main():
         why = "TRADABLE (missing key)" if base and not unsafe else ("unsafe hook" if base else "no ETH/WETH/USDG side")
         verdict[why] += n
         born = int(logs[0]["blockNumber"], 16)
-        print(f"  {pid[:14]} {n:4d} rushes: {why} | base {base or '-'} | hooks {hooks[:10]}.. | created block {born}")
+        print(f"  {pid[:14]} {n:4d} rushes: {why} | base {base or '-'} | hooks {hooks[:10]}.. | created block {born} | key in file now: {'yes' if pid in known else 'NO'}")
     print("top pools by verdict (rushes): " + ", ".join(f"{k} {v}" for k, v in verdict.items()))
 
 
