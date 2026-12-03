@@ -23,6 +23,7 @@
 #   each run's own v4_pool_keys.json). Read-only on the chain.
 #   Usage: python3 deploy/v4-history.py [out_dir=paper-out] [from_block=0]
 # ============================================================================
+import fcntl
 import json
 import os
 import sys
@@ -105,8 +106,23 @@ def main():
     os.makedirs(out_dir, exist_ok=True)
     out = os.path.join(out_dir, "v4_pool_keys.json")
     prog = os.path.join(out_dir, "v4_history_progress.json")
+    # One copy at a time (live start and the background jobs both run this):
+    # two copies writing the same files lost pools (Dec 3 finding).
+    lock = open(os.path.join(out_dir, ".v4-history.lock"), "w")
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        print("v4-history: another copy is running; skipping", file=sys.stderr)
+        return
     keys = json.load(open(out)) if os.path.exists(out) else {}
     st = json.load(open(prog)) if os.path.exists(prog) else {"next": start, "seen": 0, "skipped_hook": 0, "skipped_pair": 0}
+    # One-off repair: re-read from V4_RESCAN_FROM once (marker file), to get
+    # back pools lost by the old overlap. Keys are only added, never removed.
+    rescan = os.environ.get("V4_RESCAN_FROM")
+    marker = os.path.join(out_dir, f"v4-rescan-{rescan}.done")
+    if rescan and not os.path.exists(marker):
+        st["next"] = min(st["next"], int(rescan))
+        print(f"v4-history: re-reading from block {rescan} (one-off repair)", file=sys.stderr)
     head = int(rpc("eth_blockNumber", []), 16)
     frm, rng, last_save = st["next"], START_R, time.time()
     print(f"v4-history: blocks {frm}..{head}, {len(keys)} keys so far", file=sys.stderr)
@@ -150,14 +166,16 @@ def main():
             rng = max(MIN_R, rng // 2)
         if time.time() - last_save > 30 or frm > head:
             for path, obj in ((out, keys), (prog, st)):
-                json.dump(obj, open(path + ".tmp", "w"))
-                os.replace(path + ".tmp", path)
+                json.dump(obj, open(f"{path}.{os.getpid()}.tmp", "w"))
+                os.replace(f"{path}.{os.getpid()}.tmp", path)
             last_save = time.time()
             print(f"v4-history: block {frm}/{head} ({100*frm/max(1,head):.0f}%) | pools seen {st['seen']} | kept {len(keys)} | requests {calls}", file=sys.stderr)
         time.sleep(0.05)
     for path, obj in ((out, keys), (prog, st)):
-        json.dump(obj, open(path + ".tmp", "w"))
-        os.replace(path + ".tmp", path)
+        json.dump(obj, open(f"{path}.{os.getpid()}.tmp", "w"))
+        os.replace(f"{path}.{os.getpid()}.tmp", path)
+    if rescan and frm > head:
+        open(marker, "w").write("done\n")
     print(f"v4-history: done to block {frm - 1} | pools seen {st['seen']} | kept {len(keys)} (tradeable) | skipped: unsafe hook {st['skipped_hook']}, other pairs {st['skipped_pair']} | requests {calls}")
 
 
