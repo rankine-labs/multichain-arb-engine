@@ -317,41 +317,17 @@ if [ -n "$TOKEN" ] && [ $((NOW - LAST)) -ge $((REPORT_EVERY_MIN * 60)) ]; then
       REPORT="=== LIVE (real money) ==="$'\n'"$LR"$'\n\n'"=== PAPER ==="$'\n'"$REPORT"
       if [ -f live.pid ] && kill -0 "$(cat live.pid)" 2>/dev/null; then RUNNING_NOW="$RUNNING_NOW | LIVE trading running"; fi
     fi
-    # Read-only backtest of the live settings on the last 7 days of paper
-    # trades (live's paper twin). Re-run at most every 6 h; cached in a file.
-    BT="paper-out/rules-backtest.txt"
-    if [ -f deploy/rules-backtest.py ] && [ -f paper-out/live1/paper_trades.jsonl ] && \
-       { [ ! -f "$BT" ] || [ -n "$(find "$BT" -mmin +360 2>/dev/null)" ] || [ deploy/rules-backtest.py -nt "$BT" ]; }; then
-      timeout 120 nice python3 -I deploy/rules-backtest.py paper-out/live1 > "$BT.tmp" 2>&1 && mv "$BT.tmp" "$BT"
+    # Read-only analyses (backtest, vanished coins, live gap, paper insights,
+    # unknown v4 pools) run DETACHED in deploy/analysis-jobs.sh so they never
+    # hold this cron's lock; the report shows their cached output files.
+    if [ -f deploy/analysis-jobs.sh ]; then
+      setsid nohup bash deploy/analysis-jobs.sh > /dev/null 2>&1 < /dev/null 7>&- 8>&- 9>&- &
     fi
-    # Read-only chain check of coins that vanished from the live wallet
-    # (who moved them). Re-run at most hourly; cached in a file.
-    VC="paper-out/vanished-check.txt"
-    if [ -f deploy/vanished-check.py ] && grep -q '"sell_nothing"' paper-out/live1/live_trades.jsonl 2>/dev/null && \
-       { [ ! -f "$VC" ] || [ -n "$(find "$VC" -mmin +60 2>/dev/null)" ] || [ deploy/vanished-check.py -nt "$VC" ]; }; then
-      timeout 300 python3 -I deploy/vanished-check.py paper-out/live1 > "$VC.tmp" 2>&1 && mv "$VC.tmp" "$VC"
-    fi
+    BT="paper-out/rules-backtest.txt"; VC="paper-out/vanished-check.txt"; LG="paper-out/live-gap.txt"
+    PI="paper-out/paper-insights.txt"; UV="paper-out/unknown-v4.txt"
     if [ -f "$VC" ]; then REPORT="$REPORT=== VANISHED COINS CHECK ($(date -u -r "$VC" '+%m-%d %H:%M') UTC) ==="$'\n'"$(head -40 "$VC")"$'\n\n'; fi
-    # Read-only: paper-twin trades split by what live did (bought / refused
-    # and why / never saw). Re-run at most every 2 h; cached in a file.
-    LG="paper-out/live-gap.txt"
-    if [ -f deploy/live-gap.py ] && [ -f paper-out/live1/paper_trades.jsonl ] && \
-       { [ ! -f "$LG" ] || [ -n "$(find "$LG" -mmin +120 2>/dev/null)" ] || [ deploy/live-gap.py -nt "$LG" ]; }; then
-      timeout 300 nice python3 -I deploy/live-gap.py paper-out/live1 > "$LG.tmp" 2>&1 && mv "$LG.tmp" "$LG"
-    fi
     if [ -f "$LG" ]; then REPORT="$REPORT=== LIVE GAP ($(date -u -r "$LG" '+%m-%d %H:%M') UTC) ==="$'\n'"$(head -45 "$LG")"$'\n\n'; fi
-    # Read-only: where paper makes/loses money (slices). Every 6 h, cached.
-    PI="paper-out/paper-insights.txt"
-    if [ -f deploy/paper-insights.py ] && [ -f paper-out/live1/paper_trades.jsonl ] && \
-       { [ ! -f "$PI" ] || [ -n "$(find "$PI" -mmin +360 2>/dev/null)" ] || [ deploy/paper-insights.py -nt "$PI" ]; }; then
-      timeout 300 nice python3 -I deploy/paper-insights.py paper-out/live1 > "$PI.tmp" 2>&1 && mv "$PI.tmp" "$PI"
-    fi
     if [ -f "$PI" ]; then REPORT="$REPORT=== PAPER INSIGHTS ($(date -u -r "$PI" '+%m-%d %H:%M') UTC) ==="$'\n'"$(head -70 "$PI")"$'\n\n'; fi
-    # Read-only, once a day: are "unknown v4 pool" skips tradable pools?
-    UV="paper-out/unknown-v4.txt"
-    if [ -f deploy/unknown-v4.py ] && { [ ! -f "$UV" ] || [ -n "$(find "$UV" -mmin +1440 2>/dev/null)" ] || [ deploy/unknown-v4.py -nt "$UV" ]; }; then
-      timeout 400 nice python3 -I deploy/unknown-v4.py paper-out/live1 > "$UV.tmp" 2>&1; mv "$UV.tmp" "$UV"
-    fi
     if [ -f "$UV" ]; then REPORT="$REPORT=== UNKNOWN V4 POOLS ($(date -u -r "$UV" '+%m-%d %H:%M') UTC) ==="$'\n'"$(head -16 "$UV")"$'\n\n'; fi
     if [ -f "$BT" ]; then REPORT="$REPORT=== LIVE SETTINGS BACKTEST ($(date -u -r "$BT" '+%m-%d %H:%M') UTC) ==="$'\n'"$(head -20 "$BT")"$'\n\n'; fi
     REMOTE="$(kv "$CONF" REMOTE_REPORT)"; [ -n "$REMOTE" ] || REMOTE="$(kv "$RUN" SNIPER_REMOTE_REPORT)"
