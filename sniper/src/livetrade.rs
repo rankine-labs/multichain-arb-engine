@@ -422,6 +422,23 @@ pub enum Rebalance {
     Unwrap(U256),
 }
 
+/// Halt reason when plain ETH for gas runs below the reserve. Unlike other
+/// halts this one clears itself once gas is back (rebalance gas rescue, or
+/// the owner topping up), because nothing is in doubt.
+pub const GAS_HALT: &str = "ETH for gas below reserve";
+
+/// Gas rescue: plain ETH under 2x the reserve and WETH available -> unwrap
+/// enough to bring ETH to 3x the reserve (or all the WETH there is). The
+/// normal plan can't do this when the wallet is too small to fund a trade on
+/// both sides; gas comes first, or nothing can trade or exit at all.
+pub fn plan_gas_rescue(eth: U256, weth: U256, reserve: U256) -> Option<U256> {
+    if eth >= reserve * U256::from(2u64) || weth.is_zero() {
+        return None;
+    }
+    let want = reserve * U256::from(3u64) - eth;
+    Some(want.min(weth))
+}
+
 /// Smallest gap between rebalances (avoids flip-flopping).
 pub const REBALANCE_EVERY: Duration = Duration::from_secs(600);
 
@@ -710,8 +727,8 @@ impl LiveTrader {
         };
         let eth = eth_r?;
         if eth < reserve {
-            self.halted = Some("ETH for gas below reserve".into());
-            return Err("ETH for gas below reserve".into());
+            self.halted = Some(GAS_HALT.into());
+            return Err(GAS_HALT.into());
         }
         let show = |x: U256| uf(x) / 10f64.powi(dec);
         if native {
@@ -909,18 +926,28 @@ impl LiveTrader {
     /// halted; at most once per REBALANCE_EVERY. Returns a log line when it
     /// did something.
     pub fn rebalance(&mut self, usd_per_eth: f64) -> Option<String> {
-        if !self.rebalance_on || self.halted.is_some() || usd_per_eth <= 0.0 || self.opens.iter().any(|p| p.pending) {
+        let gas_halt = self.halted.as_deref() == Some(GAS_HALT);
+        if !self.rebalance_on || (self.halted.is_some() && !gas_halt) || usd_per_eth <= 0.0 || self.opens.iter().any(|p| p.pending) {
             return None;
+        }
+        let eth = self.eth_wei().ok()?;
+        let reserve = U256::from((MIN_ETH_RESERVE * 1e18) as u128);
+        // Gas is back (owner topped up, or an earlier rescue): lift the gas halt.
+        if gas_halt && eth >= reserve * U256::from(2u64) {
+            self.halted = None;
+            self.log(json!({"event": "gas_halt_cleared", "eth": uf(eth) / 1e18}));
+            return Some(format!("LIVE: gas back ({:.5} ETH), halt lifted", uf(eth) / 1e18));
         }
         if self.last_rebalance.is_some_and(|t| t.elapsed() < REBALANCE_EVERY) {
             return None;
         }
-        let eth = self.eth_wei().ok()?;
         let weth = self.sender.balance(WETH).ok()?;
         // One trade (+5% for price moves) on each side; ETH also keeps the reserve.
         let trade = base_amount(self.gate.max_trade_usd * 1.05, usd_per_eth, 18);
-        let reserve = U256::from((MIN_ETH_RESERVE * 1e18) as u128);
-        let plan = plan_rebalance(eth, weth, trade + reserve, trade);
+        let plan = match plan_gas_rescue(eth, weth, reserve) {
+            Some(a) => Rebalance::Unwrap(a),
+            None => plan_rebalance(eth, weth, trade + reserve, trade),
+        };
         let (label, tx) = match plan {
             Rebalance::Nothing => return None,
             Rebalance::Wrap(a) => ("wrap ETH -> WETH", LiveTx { label: "wrap ETH -> WETH".into(), to: WETH.into(), data: vec![0xd0, 0xe3, 0x0d, 0xb0], gas: live::GAS_APPROVE, value: a }),
@@ -935,7 +962,15 @@ impl LiveTrader {
             Rebalance::Wrap(a) | Rebalance::Unwrap(a) => uf(a) / 1e18,
             Rebalance::Nothing => 0.0,
         };
+        // The gas halt would block the unwrap itself: lift it for this one
+        // send, and put it back if the rescue did not land.
+        if gas_halt {
+            self.halted = None;
+        }
         let r = self.run(&[tx], label);
+        if gas_halt && r.swap != SwapFate::Done && self.halted.is_none() {
+            self.halted = Some(GAS_HALT.into());
+        }
         self.log(json!({"event": "rebalance", "what": label, "eth_amount": amount, "eth_before": uf(eth) / 1e18, "weth_before": uf(weth) / 1e18,
                         "done": r.swap == SwapFate::Done, "error": r.error, "gas_eth": r.gas_eth, "txs": r.txs_json()}));
         Some(format!("LIVE: {label} {amount:.5} ETH ({})", if r.swap == SwapFate::Done { "done" } else { "NOT done" }))
@@ -980,6 +1015,19 @@ pub fn wallet_status(read_url: &str) -> Result<String, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn gas_rescue_plan() {
+        let e = |x: f64| U256::from((x * 1e4).round() as u128) * U256::from(100_000_000_000_000u128);
+        let r = e(0.0005);
+        // Dry: 0.0005 ETH, 0.004 WETH -> unwrap 0.001 (ETH back to 0.0015).
+        assert_eq!(plan_gas_rescue(e(0.0005), e(0.004), r), Some(e(0.001)));
+        // Little WETH: unwrap all of it.
+        assert_eq!(plan_gas_rescue(e(0.0002), e(0.0003), r), Some(e(0.0003)));
+        // Enough gas, or no WETH: nothing.
+        assert_eq!(plan_gas_rescue(e(0.001), e(0.004), r), None);
+        assert_eq!(plan_gas_rescue(e(0.0001), U256::ZERO, r), None);
+    }
 
     #[test]
     fn rebalance_plan() {

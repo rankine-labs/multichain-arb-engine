@@ -169,8 +169,11 @@ def main():
 
     # Problems from the live log (last 24 h of lines is enough for a status page).
     probs = {}
+    last_halt = None
     if os.path.exists("live.log"):
         for line in open("live.log", errors="replace").readlines()[-20000:]:
+            if "HALTED:" in line:
+                last_halt = line.strip()
             if not line.startswith("LIVE"):
                 continue
             for key in ("not done", "HALT", "halt", "refus", "stuck", "unknown"):
@@ -183,6 +186,8 @@ def main():
     except OSError:
         pass
     print("\nproblems in recent log: " + (", ".join(f"{k} x{v}" for k, v in probs.items()) or "none"))
+    if last_halt:
+        print("last halt line: " + last_halt[:200])
 
     b = balances()
     print("wallet: " + (f"{b[0]:.4f} ETH | {b[1]:.4f} WETH | {b[2]:.2f} USDG" if b else "public node did not answer"))
