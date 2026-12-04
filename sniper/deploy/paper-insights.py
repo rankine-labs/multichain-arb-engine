@@ -175,8 +175,11 @@ def main():
     # trades, from the chart. Compare plans with each other, per venue.
     lab = [r for r in rows(os.path.join(out, "exit_lab.jsonl")) if r.get("group") == "main" and isinstance(r.get("plans_pct"), dict)]
     if lab:
-        for ven in ("all", "v3", "v4"):
-            part = [r for r in lab if ven == "all" or r.get("venue") == ven]
+        lab.sort(key=lambda r: r.get("open_block", 0))
+        h = len(lab) // 2
+        groups = [(v, [r for r in lab if v == "all" or r.get("venue") == v]) for v in ("all", "v3", "v4")]
+        groups += [("1st half", lab[:h]), ("2nd half", lab[h:])]
+        for ven, part in groups:
             if len(part) < 10:
                 continue
             names = list(part[0]["plans_pct"])
