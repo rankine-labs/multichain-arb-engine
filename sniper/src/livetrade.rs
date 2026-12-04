@@ -409,6 +409,26 @@ pub struct LiveTrader {
     /// it last moved anything (at most once per REBALANCE_EVERY).
     pub rebalance_on: bool,
     last_rebalance: Option<Instant>,
+    /// Demand-led balance: the side a buy last failed on for lack of money
+    /// (true = plain ETH / V4, false = WETH / V3) and when.
+    wanted: Option<(bool, Instant)>,
+}
+
+/// How long a failed-for-money buy keeps steering the balance.
+pub const WANTED_FOR: Duration = Duration::from_secs(1800);
+
+/// Demand-led balance: the wallet can't fund a trade on both sides, and a buy
+/// just failed on one side. Move enough from the other side to fund that one
+/// (need + 20%, or all the other side has if that still covers the need).
+/// `keep` = what the giving side must keep (the gas reserve when it's ETH).
+pub fn plan_fund(have: U256, other: U256, need: U256, keep: U256) -> Option<U256> {
+    if have >= need || other <= keep {
+        return None;
+    }
+    let spare = other - keep;
+    let want = need + need / U256::from(5u64) - have;
+    let mv = want.min(spare);
+    (have + mv >= need).then_some(mv)
 }
 
 /// What the wallet should wrap or unwrap so both payment sides can afford a
@@ -524,7 +544,7 @@ impl LiveTrader {
     pub fn assemble(sender: Sender, gate: Gate, ledger: Ledger, hours: Option<(u32, u32)>, cfg: LiveCfg, read_url: &str, out: &Path) -> LiveTrader {
         let state_path = out.join("live_open.json");
         let opens = std::fs::read_to_string(&state_path).ok().and_then(|t| serde_json::from_str::<Value>(&t).ok()).map(|v| opens_from_json(&v)).unwrap_or_default();
-        LiveTrader { sender, gate, ledger, hours, opens, max_open: 1, halted: None, fails: 0, cfg, state_path, log_path: out.join("live_trades.jsonl"), rpc: Rpc::new(read_url), signal: None, rebalance_on: false, last_rebalance: None }
+        LiveTrader { sender, gate, ledger, hours, opens, max_open: 1, halted: None, fails: 0, cfg, state_path, log_path: out.join("live_trades.jsonl"), rpc: Rpc::new(read_url), signal: None, rebalance_on: false, last_rebalance: None, wanted: None }
     }
 
     /// The open position on this pool, if any.
@@ -733,11 +753,15 @@ impl LiveTrader {
         let show = |x: U256| uf(x) / 10f64.powi(dec);
         if native {
             if eth < base_in + reserve {
+                self.wanted = Some((true, Instant::now()));
                 return Err(format!("wallet has {:.6} ETH, needs {:.6} plus the {MIN_ETH_RESERVE} ETH gas reserve", show(eth), show(base_in)));
             }
         } else {
             let have = base_r.clone()?;
             if have < base_in {
+                if info.base_addr.eq_ignore_ascii_case(WETH) {
+                    self.wanted = Some((false, Instant::now()));
+                }
                 return Err(format!("wallet has {:.6} {b}, needs {:.6} {b} (live never swaps between base coins)", show(have), show(base_in), b = info.base));
             }
         }
@@ -944,10 +968,24 @@ impl LiveTrader {
         let weth = self.sender.balance(WETH).ok()?;
         // One trade (+5% for price moves) on each side; ETH also keeps the reserve.
         let trade = base_amount(self.gate.max_trade_usd * 1.05, usd_per_eth, 18);
-        let plan = match plan_gas_rescue(eth, weth, reserve) {
+        let mut plan = match plan_gas_rescue(eth, weth, reserve) {
             Some(a) => Rebalance::Unwrap(a),
             None => plan_rebalance(eth, weth, trade + reserve, trade),
         };
+        // Too little to fund both sides: fund the side a buy just failed on.
+        if plan == Rebalance::Nothing {
+            if let Some((want_eth, _)) = self.wanted.filter(|(_, t)| t.elapsed() < WANTED_FOR) {
+                plan = if want_eth {
+                    plan_fund(eth, weth, trade + reserve, U256::ZERO).map(Rebalance::Unwrap)
+                } else {
+                    plan_fund(weth, eth, trade, reserve * U256::from(2u64)).map(Rebalance::Wrap)
+                }
+                .unwrap_or(Rebalance::Nothing);
+                if plan != Rebalance::Nothing {
+                    self.wanted = None;
+                }
+            }
+        }
         let (label, tx) = match plan {
             Rebalance::Nothing => return None,
             Rebalance::Wrap(a) => ("wrap ETH -> WETH", LiveTx { label: "wrap ETH -> WETH".into(), to: WETH.into(), data: vec![0xd0, 0xe3, 0x0d, 0xb0], gas: live::GAS_APPROVE, value: a }),
@@ -1015,6 +1053,19 @@ pub fn wallet_status(read_url: &str) -> Result<String, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn demand_led_funding() {
+        let e = |x: f64| U256::from((x * 1e4).round() as u128) * U256::from(100_000_000_000_000u128);
+        // V4 buy failed: 0.0015 ETH, 0.003 WETH, needs 0.0025 ETH -> unwrap 0.0015 (to need + 20%).
+        assert_eq!(plan_fund(e(0.0015), e(0.003), e(0.0025), U256::ZERO), Some(e(0.0015)));
+        // Other side too small to cover the need: nothing.
+        assert_eq!(plan_fund(e(0.0005), e(0.001), e(0.0025), U256::ZERO), None);
+        // V3 buy failed: WETH 0.0005, ETH 0.004 keeping 0.001 -> wrap 0.0019.
+        assert_eq!(plan_fund(e(0.0005), e(0.004), e(0.002), e(0.001)), Some(e(0.0019)));
+        // Already enough: nothing.
+        assert_eq!(plan_fund(e(0.003), e(0.004), e(0.002), U256::ZERO), None);
+    }
 
     #[test]
     fn gas_rescue_plan() {
