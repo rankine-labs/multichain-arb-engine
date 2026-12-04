@@ -65,11 +65,29 @@ def load(dirs, days):
             t["_open"] = unix_of(t["open_block"])
             t["_close"] = unix_of(t.get("close_block") or t["open_block"] + 525)  # ~60 s if missing
             out.append(t)
+    # Buy-time facts (pool age) from the paper "taken" signal rows.
+    ages = {}
+    for d in dirs:
+        p = os.path.join(d, "signals.jsonl")
+        if not os.path.exists(p):
+            continue
+        for line in open(p, errors="replace"):
+            if '"taken": true' not in line and '"taken":true' not in line:
+                continue
+            try:
+                r = json.loads(line)
+            except ValueError:
+                continue
+            a = (r.get("rug") or {}).get("pool_age_s")
+            if isinstance(a, (int, float)):
+                ages[(r.get("pool"), r.get("block"))] = a
+    for t in out:
+        t["_age"] = ages.get((t.get("pool"), t["open_block"]))
     out.sort(key=lambda t: t["open_block"])
     return out
 
 
-def replay(trades, size, max_open, cap, streak=0, buys_max=0, streak_win=1800, day_max=0, flow_max=0.0):
+def replay(trades, size, max_open, cap, streak=0, buys_max=0, streak_win=1800, day_max=0, flow_max=0.0, min_age=0, skip_hours=()):
     """Replay with the live rules. streak = stop-losses in 30 min that block a
     coin till UTC midnight (0 = off); buys_max = max buys of a coin per 30 min
     (0 = off). Returns (kept trades with scaled net, skip counts)."""
@@ -99,6 +117,14 @@ def replay(trades, size, max_open, cap, streak=0, buys_max=0, streak_win=1800, d
             continue
         if t.get("venue") == "v3" and coin in last_v3_stop and now - last_v3_stop[coin] < V3_COOL_S:
             skips["v3 cooldown"] += 1
+            continue
+        # Minimum pool age (unknown age counts as too young).
+        if min_age and (t.get("_age") is None or t["_age"] < min_age):
+            skips["pool younger than min"] += 1
+            continue
+        # Toronto hours to sit out.
+        if skip_hours and time.gmtime(now - 5 * 3600).tm_hour in skip_hours:
+            skips["hour off"] += 1
             continue
         # Per-coin daily limit (Toronto day): at most day_max trades.
         if day_max and len([b for b in buys[coin] if int((b - 5 * 3600) // 86400) == int((now - 5 * 3600) // 86400)]) >= day_max:
@@ -174,11 +200,18 @@ def main():
     # Live today: 4 stops in 60 min. Cuts tested on top of it.
     live = dict(streak=4, streak_win=3600)
     print(line("LIVE NOW (4 stops/60m)", *replay(trades, size, 1, 15, **live)))
-    for dm in (6, 10, 15):
-        print(line(f"+ max {dm} trades/coin/day", *replay(trades, size, 1, 15, day_max=dm, **live)))
-    for fm in (3, 4, 6):
-        print(line(f"+ skip buyers >= {fm}x sellers", *replay(trades, size, 1, 15, flow_max=fm, **live)))
-    print(line("+ both (10/day, 4x)", *replay(trades, size, 1, 15, day_max=10, flow_max=4, **live)))
+    known = sum(t.get("_age") is not None for t in trades)
+    print(f"(pool age known for {known} of {len(trades)} trades)")
+    for ma in (1800, 3600, 7200):
+        print(line(f"+ pool at least {ma // 60} min old", *replay(trades, size, 1, 15, min_age=ma, **live)))
+    off = tuple(range(8, 12)) + tuple(range(16, 20))
+    print(line("+ off 08-12 & 16-20 Toronto", *replay(trades, size, 1, 15, skip_hours=off, **live)))
+    print(line("+ 60 min old + hours off", *replay(trades, size, 1, 15, min_age=3600, skip_hours=off, **live)))
+    # Out-of-sample check: first half vs second half of the period.
+    half = len(trades) // 2
+    for nm, part in (("1st half", trades[:half]), ("2nd half", trades[half:])):
+        print(line(f"{nm}: LIVE NOW", *replay(part, size, 1, 15, **live)))
+        print(line(f"{nm}: + 60 min old", *replay(part, size, 1, 15, min_age=3600, **live)))
     for streak in ():
         for win in (30, 60, 90):
             print(line(f"{streak} stops in {win}m", *replay(trades, size, 1, 15, streak=streak, streak_win=win * 60)))
