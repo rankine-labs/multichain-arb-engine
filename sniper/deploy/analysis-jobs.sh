@@ -26,7 +26,7 @@ run() { timeout "$3" nice python3 -I "$1" "$L1" > "$2.tmp" 2>&1 && mv "$2.tmp" "
 if [ -f "$L1/paper_trades.jsonl" ]; then
   stale paper-out/rules-backtest.txt 360 deploy/rules-backtest.py && run deploy/rules-backtest.py paper-out/rules-backtest.txt 300
   stale paper-out/live-gap.txt 120 deploy/live-gap.py && run deploy/live-gap.py paper-out/live-gap.txt 600
-  stale paper-out/paper-insights.txt 360 deploy/paper-insights.py && run deploy/paper-insights.py paper-out/paper-insights.txt 600
+  stale paper-out/paper-insights.txt 120 deploy/paper-insights.py && run deploy/paper-insights.py paper-out/paper-insights.txt 600
 fi
 if grep -q '"sell_nothing"' "$L1/live_trades.jsonl" 2>/dev/null; then
   stale paper-out/vanished-check.txt 60 deploy/vanished-check.py && run deploy/vanished-check.py paper-out/vanished-check.txt 300
