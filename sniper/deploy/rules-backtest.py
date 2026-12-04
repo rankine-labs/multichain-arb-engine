@@ -207,12 +207,13 @@ def main():
         print(line(f"+ pool at least {ma // 60} min old", *replay(trades, size, 1, 15, min_age=ma, **live)))
     off = tuple(range(8, 12)) + tuple(range(16, 20))
     print(line("+ off 08-12 & 16-20 Toronto", *replay(trades, size, 1, 15, skip_hours=off, **live)))
-    print(line("+ 60 min old + hours off", *replay(trades, size, 1, 15, min_age=3600, skip_hours=off, **live)))
+    print(line("+ live 20-8 only (one window)", *replay(trades, size, 1, 15, skip_hours=tuple(range(8, 20)), **live)))
     # Out-of-sample check: first half vs second half of the period.
     half = len(trades) // 2
     for nm, part in (("1st half", trades[:half]), ("2nd half", trades[half:])):
         print(line(f"{nm}: LIVE NOW", *replay(part, size, 1, 15, **live)))
-        print(line(f"{nm}: + 60 min old", *replay(part, size, 1, 15, min_age=3600, **live)))
+        print(line(f"{nm}: + off 08-12 & 16-20", *replay(part, size, 1, 15, skip_hours=off, **live)))
+        print(line(f"{nm}: + live 20-8 only", *replay(part, size, 1, 15, skip_hours=tuple(range(8, 20)), **live)))
     for streak in ():
         for win in (30, 60, 90):
             print(line(f"{streak} stops in {win}m", *replay(trades, size, 1, 15, streak=streak, streak_win=win * 60)))
