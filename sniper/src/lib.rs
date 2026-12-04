@@ -23,6 +23,7 @@
 // ============================================================================
 pub mod burnscan;
 pub mod calibrate;
+pub mod exitlab;
 pub mod curve;
 pub mod engine;
 pub mod enginetrial;

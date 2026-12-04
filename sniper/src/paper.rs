@@ -1538,6 +1538,9 @@ pub fn run(cfg: Config) -> Result<(), String> {
     // Take-profit study rows (AfterWatch), measure only.
     let mut f_after = open("after_exit.jsonl")?;
     let mut after: Vec<AfterWatch> = Vec::new();
+    // Exit lab rows (exitlab.rs), measure only.
+    let mut f_lab = open("exit_lab.jsonl")?;
+    let mut labs: Vec<crate::exitlab::Lab> = Vec::new();
     let write = |f: &mut BufWriter<std::fs::File>, v: Value| -> Result<(), String> {
         serde_json::to_writer(&mut *f, &v).map_err(|e| e.to_string())?;
         f.write_all(b"\n").map_err(|e| e.to_string())?;
@@ -2377,6 +2380,23 @@ pub fn run(cfg: Config) -> Result<(), String> {
             }
         }
 
+        // ---- exit lab: feed each lab its chart, write it out when done ----
+        let mut li = 0;
+        while li < labs.len() {
+            let l = &mut labs[li];
+            let held = l.opened.elapsed();
+            let finished = match det.last_price(&l.pool) {
+                Some(px) => l.on_price(px, held),
+                None => false,
+            } || held > crate::exitlab::Lab::max_hold() + Duration::from_secs(5);
+            if finished {
+                let l = labs.remove(li);
+                write(&mut f_lab, l.row())?;
+            } else {
+                li += 1;
+            }
+        }
+
         // ---- take-profit study: watch closed trades' charts a while longer ----
         let mut ai = 0;
         while ai < after.len() {
@@ -2988,6 +3008,10 @@ pub fn run(cfg: Config) -> Result<(), String> {
                         peak: 0.0,
                         trough: 0.0,
                     });
+                    // Exit lab: play several exit plans on this trade's chart (measure only).
+                    if let Some(np) = positions.last() {
+                        labs.push(crate::exitlab::Lab::new(&np.pool, np.open_block, np.info.venue_name(), np.young_age.is_some(), np.entry_price));
+                    }
                 }
                 other => {
                     skip(&mut f_sig, format!("quote failed: {other:?}"))?;

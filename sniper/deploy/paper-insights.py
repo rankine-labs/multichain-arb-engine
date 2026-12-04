@@ -171,6 +171,18 @@ def main():
         if sl:
             print(f"stop-loss trades ({len(sl)}): {100 * sum(t['peak_pct'] >= 3 for t in sl) / len(sl):.0f}% were up 3%+ first, "
                   f"{100 * sum(t['peak_pct'] >= 5 for t in sl) / len(sl):.0f}% up 5%+ first")
+    # Exit lab (exit_lab.jsonl, from Dec 4): every exit plan on the same
+    # trades, from the chart. Compare plans with each other, per venue.
+    lab = [r for r in rows(os.path.join(out, "exit_lab.jsonl")) if r.get("group") == "main" and isinstance(r.get("plans_pct"), dict)]
+    if lab:
+        for ven in ("all", "v3", "v4"):
+            part = [r for r in lab if ven == "all" or r.get("venue") == ven]
+            if len(part) < 10:
+                continue
+            names = list(part[0]["plans_pct"])
+            tot = {n: sum(r["plans_pct"].get(n, 0) for r in part) for n in names}
+            best = max(tot, key=tot.get)
+            print(f"exit lab {ven} ({len(part)} trades, sum of % moves): " + " | ".join(f"{n} {tot[n]:+.0f}" for n in names) + f"  -> best {best}")
     print("signals skipped (main group), top reasons: " + ", ".join(f"{k} {v}" for k, v in skips.most_common(10)))
 
 
