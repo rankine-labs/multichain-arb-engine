@@ -17,6 +17,7 @@
 import datetime
 import glob
 import json
+import collections
 import os
 import time
 import statistics
@@ -188,6 +189,14 @@ def main():
     print("\nproblems in recent log: " + (", ".join(f"{k} x{v}" for k, v in probs.items()) or "none"))
     if last_halt:
         print("last halt line: " + last_halt[:200])
+    # Why live buys failed (live.log "LIVE: buy <token> not done (<why>)").
+    if os.path.exists("live.log"):
+        fails = [l.strip() for l in open("live.log", errors="replace").readlines()[-20000:] if l.startswith("LIVE: buy ") and " not done (" in l]
+        if fails:
+            import re
+            why = collections.Counter(re.sub(r"[0-9.]+", "#", l.split(" not done (", 1)[1])[:70] for l in fails[-200:])
+            print(f"live buys not done (last {min(len(fails), 200)}): " + "; ".join(f"{k} x{v}" for k, v in why.most_common(4)))
+            print("  latest: " + fails[-1][:180])
 
     b = balances()
     print("wallet: " + (f"{b[0]:.4f} ETH | {b[1]:.4f} WETH | {b[2]:.2f} USDG" if b else "public node did not answer"))
