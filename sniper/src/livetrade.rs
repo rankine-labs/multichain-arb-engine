@@ -459,6 +459,17 @@ pub fn plan_gas_rescue(eth: U256, weth: U256, reserve: U256) -> Option<U256> {
     Some(want.min(weth))
 }
 
+/// Fit to wallet: smallest trade worth sending, and ETH kept on top of the
+/// gas reserve for the buy's own gas.
+pub const MIN_TRADE_USD: f64 = 2.0;
+pub const GAS_MARGIN_WEI: U256 = U256::from_limbs([100_000_000_000_000, 0, 0, 0]); // 0.0001 ETH
+
+/// What the wallet can put into one trade after keeping `keep`; None when
+/// that is under `min_in`.
+pub fn fit_to_wallet(have: U256, keep: U256, min_in: U256) -> Option<U256> {
+    (have > keep && have - keep >= min_in).then(|| have - keep)
+}
+
 /// Smallest gap between rebalances (avoids flip-flopping).
 pub const REBALANCE_EVERY: Duration = Duration::from_secs(600);
 
@@ -724,7 +735,7 @@ impl LiveTrader {
             return Err(format!("no {} price", info.base));
         }
         let dec = base_dec(info.base);
-        let base_in = base_amount(self.gate.max_trade_usd, usd_per_base, dec);
+        let mut base_in = base_amount(self.gate.max_trade_usd, usd_per_base, dec);
         if base_in.is_zero() {
             return Err("trade size rounds to zero".into());
         }
@@ -751,10 +762,20 @@ impl LiveTrader {
             return Err(GAS_HALT.into());
         }
         let show = |x: U256| uf(x) / 10f64.powi(dec);
+        // Fit to wallet: when the wallet holds less than one full trade, trade
+        // what it holds (down to MIN_TRADE_USD) instead of skipping. Smaller
+        // than the set size only, never bigger.
+        let min_in = base_amount(MIN_TRADE_USD, usd_per_base, dec);
+        let mut quote_r = quote_r;
         if native {
             if eth < base_in + reserve {
                 self.wanted = Some((true, Instant::now()));
-                return Err(format!("wallet has {:.6} ETH, needs {:.6} plus the {MIN_ETH_RESERVE} ETH gas reserve", show(eth), show(base_in)));
+                let fit = fit_to_wallet(eth, reserve + GAS_MARGIN_WEI, min_in);
+                match fit {
+                    Some(f) if f < base_in => base_in = f,
+                    _ => return Err(format!("wallet has {:.6} ETH, needs {:.6} plus the {MIN_ETH_RESERVE} ETH gas reserve", show(eth), show(base_in))),
+                }
+                quote_r = quote_with(&self.rpc, &info.venue, &info.base_addr, &info.token, base_in);
             }
         } else {
             let have = base_r.clone()?;
@@ -762,9 +783,14 @@ impl LiveTrader {
                 if info.base_addr.eq_ignore_ascii_case(WETH) {
                     self.wanted = Some((false, Instant::now()));
                 }
-                return Err(format!("wallet has {:.6} {b}, needs {:.6} {b} (live never swaps between base coins)", show(have), show(base_in), b = info.base));
+                match fit_to_wallet(have, U256::ZERO, min_in) {
+                    Some(f) if f < base_in => base_in = f,
+                    _ => return Err(format!("wallet has {:.6} {b}, needs {:.6} {b} (live never swaps between base coins)", show(have), show(base_in), b = info.base)),
+                }
+                quote_r = quote_with(&self.rpc, &info.venue, &info.base_addr, &info.token, base_in);
             }
         }
+        let trade_usd = show(base_in) * usd_per_base;
         let quote = quote_r?;
         if quote.is_zero() {
             return Err("quote is zero".into());
@@ -808,9 +834,9 @@ impl LiveTrader {
                 pos.base_in = spent_from(base_before, base_after, native, r.gas_wei);
                 pos.tokens = tokens;
                 pos.pending = false;
-                let live_per_usd = uf(tokens) / self.gate.max_trade_usd;
+                let live_per_usd = uf(tokens) / trade_usd;
                 let paper_per_usd = if paper_usd_in > 0.0 { uf(paper_tokens) / paper_usd_in } else { 0.0 };
-                self.log(json!({"event": "buy", "venue": venue, "pool": pool, "token": info.token, "base": info.base, "usd": self.gate.max_trade_usd,
+                self.log(json!({"event": "buy", "venue": venue, "pool": pool, "token": info.token, "base": info.base, "usd": trade_usd,
                                 "base_planned": base_in.to_string(), "base_spent": pos.base_in.to_string(),
                                 "quote_tokens": quote.to_string(), "min_tokens": min.to_string(), "tokens": tokens.to_string(),
                                 "fill_vs_quote_pct": fill_vs_quote_pct(tokens, quote), "gas_eth": r.gas_eth, "txs": r.txs_json(),
@@ -819,7 +845,7 @@ impl LiveTrader {
                                 "live_vs_paper_pct": (paper_per_usd > 0.0).then(|| (live_per_usd / paper_per_usd - 1.0) * 100.0),
                                 "warning": r.error, "pos": pos.to_json(),
                                 "timing": timing_json(pre_send_ms, &r, signal)}));
-                eprintln!("LIVE: BUY {} [{venue}] ${:.2} of {} -> {} tokens (quote {}, paper {} for ${paper_usd_in:.0})", info.token, self.gate.max_trade_usd, info.base, tokens, quote, paper_tokens);
+                eprintln!("LIVE: BUY {} [{venue}] ${:.2} of {} -> {} tokens (quote {}, paper {} for ${paper_usd_in:.0})", info.token, trade_usd, info.base, tokens, quote, paper_tokens);
                 self.put(pos);
                 Ok(())
             }
@@ -1053,6 +1079,17 @@ pub fn wallet_status(read_url: &str) -> Result<String, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fit_trade_to_wallet() {
+        let e = |x: f64| U256::from((x * 1e4).round() as u128) * U256::from(100_000_000_000_000u128);
+        // 0.0036 ETH, keep 0.0006, min 0.0013 -> trade 0.003.
+        assert_eq!(fit_to_wallet(e(0.0036), e(0.0006), e(0.0013)), Some(e(0.003)));
+        // Under the minimum: skip.
+        assert_eq!(fit_to_wallet(e(0.0015), e(0.0006), e(0.0013)), None);
+        assert_eq!(fit_to_wallet(e(0.0005), e(0.0006), e(0.0013)), None);
+        assert_eq!(GAS_MARGIN_WEI, e(0.0001));
+    }
 
     #[test]
     fn demand_led_funding() {
