@@ -78,7 +78,8 @@ def load(dirs, days):
                 r = json.loads(line)
             except ValueError:
                 continue
-            a = (r.get("rug") or {}).get("pool_age_s")
+            rug = r.get("rug") if isinstance(r, dict) else None
+            a = rug.get("pool_age_s") if isinstance(rug, dict) else None
             if isinstance(a, (int, float)):
                 ages[(r.get("pool"), r.get("block"))] = a
     for t in out:

@@ -325,6 +325,10 @@ if [ -n "$TOKEN" ] && [ $((NOW - LAST)) -ge $((REPORT_EVERY_MIN * 60)) ]; then
     fi
     BT="paper-out/rules-backtest.txt"; VC="paper-out/vanished-check.txt"; LG="paper-out/live-gap.txt"
     PI="paper-out/paper-insights.txt"; UV="paper-out/unknown-v4.txt"
+    # A failed analysis keeps its old output; show the newest error lines.
+    for E in paper-out/*.txt.err; do
+      [ -f "$E" ] && [ -z "$(find "$E" -mmin +360 2>/dev/null)" ] && REPORT="$REPORT=== ANALYSIS ERROR ($E) ==="$'\n'"$(tail -4 "$E")"$'\n\n'
+    done
     if [ -f "$VC" ]; then REPORT="$REPORT=== VANISHED COINS CHECK ($(date -u -r "$VC" '+%m-%d %H:%M') UTC) ==="$'\n'"$(head -40 "$VC")"$'\n\n'; fi
     if [ -f "$LG" ]; then REPORT="$REPORT=== LIVE GAP ($(date -u -r "$LG" '+%m-%d %H:%M') UTC) ==="$'\n'"$(head -45 "$LG")"$'\n\n'; fi
     if [ -f "$PI" ]; then REPORT="$REPORT=== PAPER INSIGHTS ($(date -u -r "$PI" '+%m-%d %H:%M') UTC) ==="$'\n'"$(head -70 "$PI")"$'\n\n'; fi
