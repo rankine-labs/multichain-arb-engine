@@ -999,6 +999,19 @@ pub fn worth_quoting(chart_gain: f64, held: Duration, tp: f64, sl: f64, hold: Du
     chart_gain >= 0.6 * tp || chart_gain <= -0.5 * sl.min(SHADOW_STOPS[0] * 2.0) || held >= hold
 }
 
+/// "5,3" (percent) -> (0.05, 0.03); anything else -> None (trailing off).
+pub fn parse_trail(v: Option<&str>) -> Option<(f64, f64)> {
+    let (a, b) = v?.trim().split_once(',')?;
+    let (a, b) = (a.trim().parse::<f64>().ok()?, b.trim().parse::<f64>().ok()?);
+    (a > 0.0 && b > 0.0 && b < 100.0).then_some((a / 100.0, b / 100.0))
+}
+
+/// Trailing stop hit: the high so far reached `arm` and the move is now
+/// `back` or more below that high.
+pub fn trail_hit(trail: Option<(f64, f64)>, peak: f64, gain: f64) -> bool {
+    trail.is_some_and(|(arm, back)| peak >= arm && gain <= peak - back)
+}
+
 /// Exit decision on the REAL result of selling now (net after fees, our
 /// own price impact and gas, as a fraction of what we paid). The chart
 /// price is only used to decide when to ask (worth_quoting).
@@ -1149,6 +1162,13 @@ pub struct Config {
     pub tp: f64,
     pub sl: f64,
     pub hold: Duration,
+    /// Trailing-stop exit per venue (exit lab "trail"): once the chart is up
+    /// `arm`, sell when it falls `back` below its high; no fixed take-profit,
+    /// stop-loss unchanged, max time `trail_hold`. SNIPER_TRAIL_V3 /
+    /// SNIPER_TRAIL_V4 = "5,3" (percent); unset = off (fixed take-profit).
+    pub trail_v3: Option<(f64, f64)>,
+    pub trail_v4: Option<(f64, f64)>,
+    pub trail_hold: Duration,
     pub rules: Rules,
     pub poll: Duration,
     /// Faster polling during night hours (SNIPER_RHC_POLL_NIGHT_MS, off if
@@ -1280,6 +1300,9 @@ impl Config {
             tp: f("SNIPER_TP_PCT", 5.0) / 100.0,
             sl: f("SNIPER_SL_PCT", 5.0) / 100.0,
             hold: Duration::from_secs_f64(f("SNIPER_HOLD_SECS", 10.0)),
+            trail_v3: parse_trail(std::env::var("SNIPER_TRAIL_V3").ok().as_deref()),
+            trail_v4: parse_trail(std::env::var("SNIPER_TRAIL_V4").ok().as_deref()),
+            trail_hold: Duration::from_secs_f64(f("SNIPER_TRAIL_HOLD_SECS", 120.0)),
             rules: Rules {
                 buys: f("SNIPER_RUSH_BUYS", 3.0) as usize,
                 window_blocks: ((f("SNIPER_RUSH_WINDOW_S", 1.0) * 1000.0 / block_ms).round() as u64).max(1),
@@ -2440,9 +2463,17 @@ pub fn run(cfg: Config) -> Result<(), String> {
             positions[pi].peak = positions[pi].peak.max(gain);
             positions[pi].trough = positions[pi].trough.min(gain);
             let vt = p.info.venue_name();
+            // Trailing-stop venues: no fixed take-profit, longer max time.
+            let trail = match vt {
+                "v3" => cfg.trail_v3,
+                "v4" => cfg.trail_v4,
+                _ => None,
+            };
+            let (tp_now, hold_now) = if trail.is_some() { (f64::INFINITY, cfg.trail_hold) } else { (cfg.tp, cfg.hold) };
+            let trailed = trail_hit(trail, positions[pi].peak, gain);
             // The chart only decides WHEN to ask; the real sale quote decides.
             let new_shadow = SHADOW_STOPS.iter().enumerate().any(|(i, lv)| gain <= -lv && p.shadow[i].is_none());
-            if worth_quoting(gain, p.opened.elapsed(), cfg.tp, cfg.sl, cfg.hold) || new_shadow {
+            if worth_quoting(gain, p.opened.elapsed(), tp_now, cfg.sl, hold_now) || new_shadow || trailed {
                 match quoter.quote(&p.info.venue, &p.info.token, &p.info.base_addr, p.tokens) {
                     Ok((out, gas_out)) => {
                         let gp = quoter.gas_price().unwrap_or(U256::ZERO);
@@ -2455,7 +2486,9 @@ pub fn run(cfg: Config) -> Result<(), String> {
                             }
                         }
                         let p = positions[pi].clone();
-                        let Some(reason) = exit_on_quote(net / p.usd_in, p.opened.elapsed(), cfg.tp, cfg.sl, cfg.hold) else {
+                        // Trailing stop: sell at the real quote once the chart trails off.
+                        let reason = if trailed { Some("trail") } else { exit_on_quote(net / p.usd_in, p.opened.elapsed(), tp_now, cfg.sl, hold_now) };
+                        let Some(reason) = reason else {
                             pi += 1;
                             continue; // the real sale isn't at a target yet: keep holding
                         };
@@ -3625,6 +3658,14 @@ mod tests {
         assert!(worth_quoting(-0.031, s(1), 0.05, 0.10, s(60)));
         assert!(worth_quoting(0.0, s(61), 0.05, 0.10, s(60)));
         // the real sale decides: chart +6% but real net +2% = keep holding
+        assert_eq!(parse_trail(Some("5,3")), Some((0.05, 0.03)));
+        assert_eq!(parse_trail(Some("x")), None);
+        assert_eq!(parse_trail(None), None);
+        assert!(trail_hit(Some((0.05, 0.03)), 0.12, 0.08));
+        assert!(!trail_hit(Some((0.05, 0.03)), 0.04, 0.0)); // never armed
+        assert!(!trail_hit(Some((0.05, 0.03)), 0.12, 0.10)); // still near the high
+        assert!(!trail_hit(None, 0.12, 0.0));
+        assert!(!worth_quoting(0.30, s(5), f64::INFINITY, 0.05, s(120))); // no fixed TP
         assert_eq!(exit_on_quote(0.02, s(5), 0.05, 0.10, s(60)), None);
         assert_eq!(exit_on_quote(0.051, s(5), 0.05, 0.10, s(60)), Some("take_profit"));
         assert_eq!(exit_on_quote(-0.11, s(5), 0.05, 0.10, s(60)), Some("stop_loss"));
