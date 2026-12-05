@@ -3000,6 +3000,12 @@ pub fn run(cfg: Config) -> Result<(), String> {
                                 lt.signal = Some((r.block, t_logs));
                                 if let Err(e) = lt.buy(&r.pool, &info, usd_per_base, tokens, usd_in) {
                                     eprintln!("LIVE: buy {} not done ({e})", info.token);
+                                    // A buy that reverted on chain says something is off with
+                                    // THIS coin: don't try it again today. (Three reverts in a
+                                    // row still halt live, but now only across different coins.)
+                                    if e.contains("reverted") && blocklist.add_temp(&info.token, "live: buy reverted on chain", next_utc_midnight_ms(unix_now())) {
+                                        eprintln!("LIVE: {} blocked for today after a reverted buy", info.token);
+                                    }
                                 }
                             }
                             Some(why) => write(&mut f_sig, json!({"pool": r.pool, "token": info.token, "live_skip": why}))?,
