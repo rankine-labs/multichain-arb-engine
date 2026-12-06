@@ -179,6 +179,11 @@ def main():
         h = len(lab) // 2
         groups = [(v, [r for r in lab if v == "all" or r.get("venue") == v]) for v in ("all", "v3", "v4")]
         groups += [("1st half", lab[:h]), ("2nd half", lab[h:])]
+        # Per-venue halves: a plan must win on its venue in both halves.
+        for v in ("v3", "v4"):
+            vl = [r for r in lab if r.get("venue") == v]
+            vh = len(vl) // 2
+            groups += [(f"{v} 1st half", vl[:vh]), (f"{v} 2nd half", vl[vh:])]
         for ven, part in groups:
             if len(part) < 10:
                 continue
