@@ -9,6 +9,8 @@
 //     tp10_h120 / tp15_h120 = higher take-profit with 120 s to get there
 //     trail = once up 5%, sell when the price falls 3% from its high
 //             (stop -5%, max 120 s)
+//     trail5_5 / trail8_4 / trail10_5 = wider trails (arm %, back %),
+//             max 120 s (180 s for 10/5), added Dec 6
 //   Each plan's result (fraction gained, from the chart) goes to
 //   exit_lab.jsonl when every plan has finished. Comparing the plans on the
 //   same trades shows which exit earns most, without risking anything.
@@ -33,7 +35,7 @@ const fn p(name: &'static str, tp: f64, hold_s: u64, trail: Option<(f64, f64)>) 
 }
 
 /// The plans every trade is played against.
-pub const PLANS: [Plan; 8] = [
+pub const PLANS: [Plan; 11] = [
     p("tp5", 0.05, 60, None),
     p("tp8", 0.08, 60, None),
     p("tp10", 0.10, 60, None),
@@ -42,6 +44,10 @@ pub const PLANS: [Plan; 8] = [
     p("tp10_h120", 0.10, 120, None),
     p("tp15_h120", 0.15, 120, None),
     p("trail", 10.0, 120, Some((0.05, 0.03))),
+    // Wider trails (Dec 6: fixed +20% beat trail 5/3 on V4 in one half).
+    p("trail5_5", 10.0, 120, Some((0.05, 0.05))),
+    p("trail8_4", 10.0, 120, Some((0.08, 0.04))),
+    p("trail10_5", 10.0, 180, Some((0.10, 0.05))),
 ];
 
 /// One trade followed by every plan.

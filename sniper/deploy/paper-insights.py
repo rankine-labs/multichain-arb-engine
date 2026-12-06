@@ -184,6 +184,14 @@ def main():
             vl = [r for r in lab if r.get("venue") == v]
             vh = len(vl) // 2
             groups += [(f"{v} 1st half", vl[:vh]), (f"{v} 2nd half", vl[vh:])]
+        # Wider trails were added Dec 6: compare them on the trades that have them.
+        wide = [r for r in lab if "trail10_5" in r["plans_pct"]]
+        if len(wide) >= 10:
+            for ven in ("all", "v3", "v4"):
+                part = [r for r in wide if ven == "all" or r.get("venue") == ven]
+                if len(part) >= 10:
+                    tot = {n: sum(r["plans_pct"][n] for r in part) for n in ("tp5", "tp20", "trail", "trail5_5", "trail8_4", "trail10_5")}
+                    print(f"exit lab wide trails {ven} ({len(part)} trades): " + " | ".join(f"{n} {v:+.0f}" for n, v in tot.items()) + f"  -> best {max(tot, key=tot.get)}")
         for ven, part in groups:
             if len(part) < 10:
                 continue
