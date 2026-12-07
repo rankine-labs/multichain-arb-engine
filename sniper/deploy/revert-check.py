@@ -94,6 +94,14 @@ def main():
             for h in re.findall(r"transaction (0x[0-9a-fA-F]{64}) reverted", line):
                 if h not in hashes:
                     hashes.append(h)
+    records = []
+    lt = os.path.join(out, "live_trades.jsonl")
+    if os.path.exists(lt):
+        for line in open(lt, errors="replace").readlines()[-3000:]:
+            try:
+                records.append(json.loads(line))
+            except ValueError:
+                pass
     print(f"revert check: {len(hashes)} reverted transactions in the recent log; last 5:")
     for h in hashes[-5:]:
         tx, _ = rpc("eth_getTransactionByHash", [h])
@@ -112,6 +120,26 @@ def main():
         print(f"  {h[:12]} block {blk} to {NAMES.get(to, to[:12])} value {val:.6f} ETH | gas {gas_used}/{gas_lim}{oog} | "
               f"wallet ETH before {int(bal or '0x0', 16) / 1e18:.6f} | input {tx['input'][:10]}")
         print(f"    replay: {decode(err)}")
+        # Universal Router execute(bytes,bytes[],uint256 deadline): deadline vs block time.
+        inp = tx["input"]
+        if inp.startswith("0x3593564c") and len(inp) >= 10 + 64 * 3:
+            deadline = int(inp[10 + 128:10 + 192], 16)
+            blk_info, _ = rpc("eth_getBlockByNumber", [hex(blk), False])
+            ts = int((blk_info or {}).get("timestamp", "0x0"), 16)
+            print(f"    deadline {deadline} vs block time {ts} -> {'EXPIRED' if ts > deadline else 'ok'} ({deadline - ts:+d} s)")
+        # The other transactions of the same live action (approvals), from live_trades.jsonl.
+        for rec in records:
+            hs = [t.get("hash") for t in rec.get("txs") or []]
+            if h in hs:
+                for t in rec.get("txs") or []:
+                    th = t.get("hash")
+                    st = "?"
+                    if th:
+                        r2, _ = rpc("eth_getTransactionReceipt", [th])
+                        st = ("ok" if r2.get("status") == "0x1" else "FAILED") + f" block {int(r2['blockNumber'], 16)}" if r2 else "no receipt"
+                    print(f"    tx {str(t.get('label') or t.get('what'))[:50]}: {str(th)[:12]} {st}")
+                print(f"    record: {rec.get('event')} {rec.get('venue')} {rec.get('base')} token {str(rec.get('token'))[:12]} error {str(rec.get('error'))[:90]}")
+                break
 
 
 if __name__ == "__main__":
