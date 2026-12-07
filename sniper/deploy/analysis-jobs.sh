@@ -38,5 +38,9 @@ if [ -f deploy/v4-history.py ] && [ -f paper-out/v4_history_progress.json ] && s
   V4_RESCAN_FROM=118000000 SNIPER_RHC_HTTP="https://rpc.mainnet.chain.robinhood.com" timeout 1800 nice python3 deploy/v4-history.py paper-out > /dev/null 2>> v4-catchup.log \
     && echo "ok $(date -u '+%m-%d %H:%M')" > paper-out/v4-catchup.stamp || echo "FAILED $(date -u '+%m-%d %H:%M')" > paper-out/v4-catchup.stamp
 fi
+# Why live transactions reverted (replayed on chain), every 30 min.
+if grep -q "reverted" live.log 2>/dev/null; then
+  stale paper-out/revert-check.txt 30 deploy/revert-check.py && run deploy/revert-check.py paper-out/revert-check.txt 300
+fi
 stale paper-out/unknown-v4.txt 1440 deploy/unknown-v4.py && run deploy/unknown-v4.py paper-out/unknown-v4.txt 900
 exit 0
