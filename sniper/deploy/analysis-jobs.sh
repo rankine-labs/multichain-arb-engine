@@ -23,10 +23,14 @@ stale() { [ ! -f "$1" ] || [ -n "$(find "$1" -mmin +"$2" 2>/dev/null)" ] || [ "$
 # run SCRIPT OUT TIMEOUT: run a script on live1, keep the old cache on failure.
 run() { timeout "$3" nice python3 -I "$1" "$L1" > "$2.tmp" 2>&1 && mv "$2.tmp" "$2" || mv "$2.tmp" "$2.err"; }
 
+# Why live transactions reverted (replayed on chain), every 30 min.
+if grep -q "reverted" live.log 2>/dev/null; then
+  stale paper-out/revert-check.txt 30 deploy/revert-check.py && run deploy/revert-check.py paper-out/revert-check.txt 300
+fi
 if [ -f "$L1/paper_trades.jsonl" ]; then
   stale paper-out/rules-backtest.txt 360 deploy/rules-backtest.py && run deploy/rules-backtest.py paper-out/rules-backtest.txt 300
-  stale paper-out/live-gap.txt 120 deploy/live-gap.py && run deploy/live-gap.py paper-out/live-gap.txt 600
-  stale paper-out/paper-insights.txt 120 deploy/paper-insights.py && run deploy/paper-insights.py paper-out/paper-insights.txt 600
+  stale paper-out/live-gap.txt 360 deploy/live-gap.py && run deploy/live-gap.py paper-out/live-gap.txt 600
+  stale paper-out/paper-insights.txt 360 deploy/paper-insights.py && run deploy/paper-insights.py paper-out/paper-insights.txt 600
 fi
 if grep -q '"sell_nothing"' "$L1/live_trades.jsonl" 2>/dev/null; then
   stale paper-out/vanished-check.txt 60 deploy/vanished-check.py && run deploy/vanished-check.py paper-out/vanished-check.txt 300
@@ -37,10 +41,6 @@ fi
 if [ -f deploy/v4-history.py ] && [ -f paper-out/v4_history_progress.json ] && stale paper-out/v4-catchup.stamp 60 deploy/v4-history.py; then
   V4_RESCAN_FROM=118000000 SNIPER_RHC_HTTP="https://rpc.mainnet.chain.robinhood.com" timeout 1800 nice python3 deploy/v4-history.py paper-out > /dev/null 2>> v4-catchup.log \
     && echo "ok $(date -u '+%m-%d %H:%M')" > paper-out/v4-catchup.stamp || echo "FAILED $(date -u '+%m-%d %H:%M')" > paper-out/v4-catchup.stamp
-fi
-# Why live transactions reverted (replayed on chain), every 30 min.
-if grep -q "reverted" live.log 2>/dev/null; then
-  stale paper-out/revert-check.txt 30 deploy/revert-check.py && run deploy/revert-check.py paper-out/revert-check.txt 300
 fi
 stale paper-out/unknown-v4.txt 1440 deploy/unknown-v4.py && run deploy/unknown-v4.py paper-out/unknown-v4.txt 900
 exit 0
