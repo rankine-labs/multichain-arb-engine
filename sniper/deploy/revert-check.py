@@ -103,7 +103,7 @@ def main():
             except ValueError:
                 pass
     print(f"revert check: {len(hashes)} reverted transactions in the recent log; last 5:")
-    for h in hashes[-5:]:
+    for h in hashes[-3:]:
         tx, _ = rpc("eth_getTransactionByHash", [h])
         rc, _ = rpc("eth_getTransactionReceipt", [h])
         if not tx or not rc:
@@ -116,6 +116,12 @@ def main():
         bal, _ = rpc("eth_getBalance", [WALLET, hex(blk - 1)])
         call = {"from": tx["from"], "to": tx["to"], "data": tx["input"], "value": tx.get("value", "0x0"), "gas": tx["gas"]}
         _, err = rpc("eth_call", [call, hex(blk - 1)])
+        if err and "historical state" in str(err.get("message", "")):
+            # Free node keeps no old state: replay against the current state
+            # instead (allowances/balances may differ, but the error type
+            # usually shows).
+            _, err = rpc("eth_call", [call, "latest"])
+            err = err or {"message": "no revert against the current state"}
         oog = " OUT OF GAS?" if gas_used >= gas_lim * 0.97 else ""
         print(f"  {h[:12]} block {blk} to {NAMES.get(to, to[:12])} value {val:.6f} ETH | gas {gas_used}/{gas_lim}{oog} | "
               f"wallet ETH before {int(bal or '0x0', 16) / 1e18:.6f} | input {tx['input'][:10]}")
