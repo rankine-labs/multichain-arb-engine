@@ -304,11 +304,15 @@ pub struct LiveCfg {
     /// Payment coins live must NOT trade with (SNIPER_LIVE_BASES_OFF, e.g.
     /// "USDG"). Paper still trades them. Empty = all supported coins allowed.
     pub bases_off: Vec<String>,
+    /// Allow V4 buys paid in a coin (WETH/USDG). Off by default: they
+    /// reverted on chain (v4_token_pay_refusal). SNIPER_LIVE_V4_TOKEN_PAY=1.
+    pub v4_token_pay: bool,
 }
 
 impl LiveCfg {
     pub fn from_lookup(get: &dyn Fn(&str) -> Option<String>) -> Result<LiveCfg, String> {
-        Ok(LiveCfg { router: RouterCfg::from_lookup(get)?, venues: liveroute::live_venues_from(get)?, max_behind_blocks: max_behind_from(get), bases_off: bases_off_from(get) })
+        Ok(LiveCfg { router: RouterCfg::from_lookup(get)?, venues: liveroute::live_venues_from(get)?, max_behind_blocks: max_behind_from(get), bases_off: bases_off_from(get),
+                     v4_token_pay: get("SNIPER_LIVE_V4_TOKEN_PAY").is_some_and(|v| v.trim() == "1") })
     }
 }
 
@@ -348,6 +352,14 @@ pub fn opens_from_json(v: &Value) -> Vec<LivePos> {
 /// Refusal when the pool's payment coin is switched off for live.
 pub fn base_refusal(base: &str, bases_off: &[String]) -> Option<String> {
     bases_off.iter().any(|b| b.eq_ignore_ascii_case(base)).then(|| format!("live trading with {base} is switched off (SNIPER_LIVE_BASES_OFF)"))
+}
+
+/// V4 buys paid in a coin (WETH/USDG) instead of plain ETH: every one sent
+/// reverted on chain (Dec 7: two USDG buys, two coins, both approvals fine,
+/// swap failed at ~36k gas). Refused for live until that route is proven;
+/// V4 buys with plain ETH and V3 buys with any base are unaffected.
+pub fn v4_token_pay_refusal(venue: &Venue, base: &str) -> Option<String> {
+    (matches!(venue, Venue::V4 { .. }) && !base.eq_ignore_ascii_case("ETH")).then(|| format!("live V4 buys paid in {base} are off (they reverted on chain); V4 trades use plain ETH"))
 }
 
 /// How the SWAP of a batch ended (approvals are reported as errors only).
@@ -700,7 +712,9 @@ impl LiveTrader {
         refuse_reason(
             self.halted.as_deref(),
             slots_busy(&self.opens, self.max_open, &info.token),
-            liveroute::venue_refusal(&info.venue, info.base, &self.cfg.venues, &self.cfg.router).or_else(|| base_refusal(info.base, &self.cfg.bases_off)),
+            liveroute::venue_refusal(&info.venue, info.base, &self.cfg.venues, &self.cfg.router)
+                .or_else(|| base_refusal(info.base, &self.cfg.bases_off))
+                .or_else(|| if self.cfg.v4_token_pay { None } else { v4_token_pay_refusal(&info.venue, info.base) }),
             in_hours(self.hours, toronto_hour(SystemTime::now())),
             // Worst case counts every open position plus this one as lost.
             self.ledger.allows(self.gate.max_trade_usd * (self.opens.len() + 1) as f64, self.gate.max_day_loss_usd),
@@ -1164,6 +1178,11 @@ mod tests {
         let off = bases_off_from(&get);
         assert_eq!(off, vec!["USDG".to_string()]);
         assert!(base_refusal("USDG", &off).is_some());
+        let v4 = Venue::V4 { key: crate::venue::V4Key { currency0: NATIVE_ETH.into(), currency1: USDG.into(), fee: 500, tick_spacing: 10, hooks: NATIVE_ETH.into() } };
+        assert!(v4_token_pay_refusal(&v4, "USDG").is_some());
+        assert!(v4_token_pay_refusal(&v4, "WETH").is_some());
+        assert!(v4_token_pay_refusal(&v4, "ETH").is_none());
+        assert!(v4_token_pay_refusal(&Venue::V3 { fee: 3000 }, "USDG").is_none());
         assert!(base_refusal("WETH", &off).is_none() && base_refusal("ETH", &off).is_none());
         // Not set: nothing is switched off.
         assert!(bases_off_from(&|_| None).is_empty());
