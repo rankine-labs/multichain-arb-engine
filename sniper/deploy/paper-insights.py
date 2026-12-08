@@ -203,6 +203,26 @@ def main():
             tot = {n: sum(r["plans_pct"].get(n, 0) for r in part) for n in names}
             best = max(tot, key=tot.get)
             print(f"exit lab {ven} ({len(part)} trades, sum of % moves): " + " | ".join(f"{n} {tot[n]:+.0f}" for n in names) + f"  -> best {best}")
+    # Size study: every main trade is also priced (buy at entry, sell at
+    # the same exit moment) at each size in SNIPER_SIZES. Rows have
+    # "ladder_for" in paper_trades.jsonl. Shows what bigger trades would
+    # really make after our own price impact.
+    lad = [r for r in rows(os.path.join(out, "paper_trades.jsonl"), ('"ladder_for"',))
+           if r.get("group") != "young" and isinstance(r.get("ladder"), list) and unix_of(r.get("open_block") or 0) >= since]
+    if lad:
+        by = collections.defaultdict(lambda: [0, 0, 0.0])
+        for r in lad:
+            for e in r["ladder"]:
+                u, n = e.get("usd"), e.get("net")
+                if isinstance(u, (int, float)) and isinstance(n, (int, float)):
+                    c = by[u]
+                    c[0] += 1
+                    c[1] += n > 0
+                    c[2] += n
+        print(f"size study ({len(lad)} trades; real quotes at each size, same exit moment):")
+        for u, c in sorted(by.items()):
+            # % per trade = average net as a share of the size (shows impact eating the edge).
+            print(f"  ${u:>6g}: {c[0]:4d} trades {100 * c[1] / c[0]:3.0f}% won | total {c[2]:+9.2f} | {100 * c[2] / c[0] / u:+.2f}% per trade")
     print("signals skipped (main group), top reasons: " + ", ".join(f"{k} {v}" for k, v in skips.most_common(10)))
 
 
