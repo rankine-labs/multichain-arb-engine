@@ -1027,11 +1027,12 @@ pub fn coin_cooling(hist: &[(u64, f64)], now: u64, window: Duration, max_loss: f
     sum < -max_loss
 }
 
-/// Stop-loss cooldown: true while `venue` is V3 and this coin's last
-/// stop-loss (unix seconds, main trades only) is less than `cool` ago.
-/// V4 (and V2) are never cooled; a zero `cool` turns it off.
+/// Stop-loss cooldown: true while this coin's last stop-loss (unix
+/// seconds, main trades only) is less than `cool` ago. The caller passes the
+/// venue's own cooldown (V3: SNIPER_SL_COOL_SECS_V3, V4: _V4); V2 is never
+/// cooled; a zero `cool` turns it off.
 pub fn sl_cooling(venue: &Venue, last_sl: Option<u64>, now: u64, cool: Duration) -> bool {
-    matches!(venue, Venue::V3 { .. }) && !cool.is_zero() && last_sl.is_some_and(|t| now.saturating_sub(t) < cool.as_secs())
+    !matches!(venue, Venue::V2 { .. }) && !cool.is_zero() && last_sl.is_some_and(|t| now.saturating_sub(t) < cool.as_secs())
 }
 
 /// How many of `times` (unix seconds) fall within the last `window`.
@@ -1144,6 +1145,9 @@ pub struct Config {
     /// the trades and no losing day (worst day -$162 -> +$6). On V4 it cost
     /// money (+$1,788 -> +$1,345), so V4 is never cooled.
     pub sl_cool_v3: Duration,
+    /// V4 re-entry cooldown after a stop-loss (Dec 9 backtest: 2 min beat
+    /// no cooldown in both halves with trailing exits).
+    pub sl_cool_v4: Duration,
     /// Stop-streak rule (all venues, main trades): this many stop-losses on
     /// one coin within `streak_window` blocks the coin until the next UTC
     /// midnight. 0 = off. SNIPER_COIN_STOPS_MAX / SNIPER_COIN_STOPS_WINDOW_MIN.
@@ -1291,6 +1295,7 @@ impl Config {
             cut_loss_usd: f("SNIPER_COIN_CUT_USD", 15.0),
             cut_window: Duration::from_secs_f64(f("SNIPER_COIN_CUT_HOURS", 6.0) * 3600.0),
             sl_cool_v3: Duration::from_secs_f64(f("SNIPER_SL_COOL_SECS_V3", 0.0).max(0.0)),
+            sl_cool_v4: Duration::from_secs_f64(f("SNIPER_SL_COOL_SECS_V4", 0.0).max(0.0)),
             streak_stops: f("SNIPER_COIN_STOPS_MAX", 0.0).max(0.0) as usize,
             streak_window: Duration::from_secs_f64(f("SNIPER_COIN_STOPS_WINDOW_MIN", 30.0).max(1.0) * 60.0),
             buys_max: f("SNIPER_COIN_BUYS_MAX", 0.0).max(0.0) as usize,
@@ -1598,7 +1603,7 @@ pub fn run(cfg: Config) -> Result<(), String> {
     write(
         &mut f_meta,
         json!({"event": "start", "wall_ms": wall_ms, "usd": cfg.usd, "sizing": "auto", "max_usd": cfg.max_usd, "max_positions": cfg.max_positions, "max_total_usd": cfg.max_total_usd, "sizes": cfg.sizes,
-               "min_sells": cfg.min_sells, "min_pool_age_s": cfg.min_pool_age_s, "coin_cut_usd": cfg.cut_loss_usd, "coin_cut_hours": cfg.cut_window.as_secs_f64() / 3600.0, "sl_cool_v3_s": cfg.sl_cool_v3.as_secs_f64(), "coin_stops_max": cfg.streak_stops, "coin_stops_window_min": cfg.streak_window.as_secs_f64() / 60.0, "coin_buys_max": cfg.buys_max, "coin_buys_window_min": cfg.buys_window.as_secs_f64() / 60.0, "max_rise_pct": cfg.max_rise_pct, "tp": cfg.tp, "sl": cfg.sl, "hold_s": cfg.hold.as_secs_f64(),
+               "min_sells": cfg.min_sells, "min_pool_age_s": cfg.min_pool_age_s, "coin_cut_usd": cfg.cut_loss_usd, "coin_cut_hours": cfg.cut_window.as_secs_f64() / 3600.0, "sl_cool_v3_s": cfg.sl_cool_v3.as_secs_f64(), "sl_cool_v4_s": cfg.sl_cool_v4.as_secs_f64(), "coin_stops_max": cfg.streak_stops, "coin_stops_window_min": cfg.streak_window.as_secs_f64() / 60.0, "coin_buys_max": cfg.buys_max, "coin_buys_window_min": cfg.buys_window.as_secs_f64() / 60.0, "max_rise_pct": cfg.max_rise_pct, "tp": cfg.tp, "sl": cfg.sl, "hold_s": cfg.hold.as_secs_f64(),
                "rush_buys": cfg.rules.buys, "window_blocks": cfg.rules.window_blocks, "rise_pct": cfg.rules.rise_pct,
                "node": crate::probe::redact(&cfg.http), "push": cfg.wss.as_deref().map(crate::probe::redact), "eth_usd": eth, "late_blocks": cfg.late_blocks,
                "venues": venue_names, "v4_lookup": cfg.v4_lookup}),
@@ -2794,9 +2799,14 @@ pub fn run(cfg: Config) -> Result<(), String> {
             // Stop-loss cooldown (V3 only, main trades only): don't re-buy a
             // coin that just stopped us out; on choppy coins that re-entry
             // was paying the chop over and over.
-            if young_age.get().is_none() && sl_cooling(&info.venue, last_sl.get(&info.token.to_ascii_lowercase()).copied(), unix_now(), cfg.sl_cool_v3) {
+            let cool = match info.venue {
+                Venue::V3 { .. } => cfg.sl_cool_v3,
+                Venue::V4 { .. } => cfg.sl_cool_v4,
+                _ => Duration::ZERO,
+            };
+            if young_age.get().is_none() && sl_cooling(&info.venue, last_sl.get(&info.token.to_ascii_lowercase()).copied(), unix_now(), cool) {
                 n_filtered += 1;
-                skip(&mut f_sig, format!("stop-loss cooldown ({:.0} min after a stop-loss)", cfg.sl_cool_v3.as_secs_f64() / 60.0))?;
+                skip(&mut f_sig, format!("stop-loss cooldown ({:.0} min after a stop-loss)", cool.as_secs_f64() / 60.0))?;
                 continue;
             }
             // Repeat-buy limit (main trades, all venues).
@@ -3700,7 +3710,7 @@ mod tests {
     }
 
     #[test]
-    fn stop_loss_cooldown_is_v3_only() {
+    fn stop_loss_cooldown_per_venue() {
         let v3 = Venue::V3 { fee: 3000 };
         let v2 = Venue::V2 { pair: "0x22".into(), token0: "0xaa".into() };
         let ten = Duration::from_secs(600);
@@ -3711,7 +3721,7 @@ mod tests {
         // No stop-loss on record, or the cooldown is off: never cooled.
         assert!(!sl_cooling(&v3, None, 1_000, ten));
         assert!(!sl_cooling(&v3, Some(1_000), 1_001, Duration::ZERO));
-        // Other venues are never cooled (V4 re-entries paid in the test).
+        // V2 is never cooled.
         assert!(!sl_cooling(&v2, Some(1_000), 1_001, ten));
     }
 
