@@ -206,22 +206,22 @@ def main():
     # UTC midnight. V3 already waits 10 min after each stop, so short windows
     # rarely fire on V3.
     # Live today: 4 stops in 60 min. Cuts tested on top of it.
-    live = dict(streak=4, streak_win=3600)
-    print(line("LIVE NOW (4 stops/60m)", *replay(trades, size, 1, 15, **live)))
+    live = dict(streak=4, streak_win=3600, v4_cool=120)  # what is live (Dec 9)
+    print(line("LIVE NOW (4 stops/60m, V4 cool 2m)", *replay(trades, size, 1, 15, **live)))
     known = sum(t.get("_age") is not None for t in trades)
     print(f"(pool age known for {known} of {len(trades)} trades)")
     for ma in (1800, 3600, 7200):
         print(line(f"+ pool at least {ma // 60} min old", *replay(trades, size, 1, 15, min_age=ma, **live)))
     off = tuple(range(8, 12)) + tuple(range(16, 20))
     print(line("+ off 08-12 & 16-20 Toronto", *replay(trades, size, 1, 15, skip_hours=off, **live)))
-    for cool in (120, 300, 600):
-        print(line(f"+ V4 cooldown {cool // 60} min after a stop", *replay(trades, size, 1, 15, v4_cool=cool, **live)))
+    for cool in (60, 300):
+        print(line(f"+ V4 cooldown {cool // 60} min after a stop", *replay(trades, size, 1, 15, **{**live, "v4_cool": cool})))
     # Out-of-sample check: first half vs second half of the period.
     half = len(trades) // 2
     for nm, part in (("1st half", trades[:half]), ("2nd half", trades[half:])):
         print(line(f"{nm}: LIVE NOW", *replay(part, size, 1, 15, **live)))
-        for cool in (120, 300, 600):
-            print(line(f"{nm}: + V4 cooldown {cool // 60} min", *replay(part, size, 1, 15, v4_cool=cool, **live)))
+        for cool in (60, 300):
+            print(line(f"{nm}: + V4 cooldown {cool // 60} min", *replay(part, size, 1, 15, **{**live, "v4_cool": cool})))
     for streak in ():
         for win in (30, 60, 90):
             print(line(f"{streak} stops in {win}m", *replay(trades, size, 1, 15, streak=streak, streak_win=win * 60)))
