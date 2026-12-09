@@ -88,7 +88,7 @@ def load(dirs, days):
     return out
 
 
-def replay(trades, size, max_open, cap, streak=0, buys_max=0, streak_win=1800, day_max=0, flow_max=0.0, min_age=0, skip_hours=()):
+def replay(trades, size, max_open, cap, streak=0, buys_max=0, streak_win=1800, day_max=0, flow_max=0.0, min_age=0, skip_hours=(), v4_cool=0):
     """Replay with the live rules. streak = stop-losses in 30 min that block a
     coin till UTC midnight (0 = off); buys_max = max buys of a coin per 30 min
     (0 = off). Returns (kept trades with scaled net, skip counts)."""
@@ -98,7 +98,8 @@ def replay(trades, size, max_open, cap, streak=0, buys_max=0, streak_win=1800, d
     stops = collections.defaultdict(list)    # coin -> stop-loss close times
     buys = collections.defaultdict(list)     # coin -> buy times
     blocked_until = {}                       # coin -> unix time
-    last_v3_stop = {}                        # coin -> close time
+    last_v3_stop = {}
+    last_v4_stop = {}                        # coin -> close time
     kept, skips = [], collections.Counter()
     for t in trades:
         now = t["_open"]
@@ -115,6 +116,10 @@ def replay(trades, size, max_open, cap, streak=0, buys_max=0, streak_win=1800, d
         day = int(now // 86400)
         if streak and blocked_until.get(coin, 0) > now:
             skips["stop-streak block"] += 1
+            continue
+        # V4 re-entry cooldown after a stop-loss (test; live has none on V4).
+        if v4_cool and t.get("venue") == "v4" and coin in last_v4_stop and now - last_v4_stop[coin] < v4_cool:
+            skips["v4 cooldown"] += 1
             continue
         if t.get("venue") == "v3" and coin in last_v3_stop and now - last_v3_stop[coin] < V3_COOL_S:
             skips["v3 cooldown"] += 1
@@ -157,6 +162,8 @@ def replay(trades, size, max_open, cap, streak=0, buys_max=0, streak_win=1800, d
         if t.get("reason") == "stop_loss":
             if t.get("venue") == "v3":
                 last_v3_stop[coin] = t["_close"]
+            elif t.get("venue") == "v4":
+                last_v4_stop[coin] = t["_close"]
             s = [x for x in stops[coin] if t["_close"] - x < streak_win] + [t["_close"]]
             stops[coin] = s
             if streak and len(s) >= streak:
@@ -207,13 +214,14 @@ def main():
         print(line(f"+ pool at least {ma // 60} min old", *replay(trades, size, 1, 15, min_age=ma, **live)))
     off = tuple(range(8, 12)) + tuple(range(16, 20))
     print(line("+ off 08-12 & 16-20 Toronto", *replay(trades, size, 1, 15, skip_hours=off, **live)))
-    print(line("+ live 20-8 only (one window)", *replay(trades, size, 1, 15, skip_hours=tuple(range(8, 20)), **live)))
+    for cool in (120, 300, 600):
+        print(line(f"+ V4 cooldown {cool // 60} min after a stop", *replay(trades, size, 1, 15, v4_cool=cool, **live)))
     # Out-of-sample check: first half vs second half of the period.
     half = len(trades) // 2
     for nm, part in (("1st half", trades[:half]), ("2nd half", trades[half:])):
         print(line(f"{nm}: LIVE NOW", *replay(part, size, 1, 15, **live)))
-        print(line(f"{nm}: + off 08-12 & 16-20", *replay(part, size, 1, 15, skip_hours=off, **live)))
-        print(line(f"{nm}: + live 20-8 only", *replay(part, size, 1, 15, skip_hours=tuple(range(8, 20)), **live)))
+        for cool in (120, 300, 600):
+            print(line(f"{nm}: + V4 cooldown {cool // 60} min", *replay(part, size, 1, 15, v4_cool=cool, **live)))
     for streak in ():
         for win in (30, 60, 90):
             print(line(f"{streak} stops in {win}m", *replay(trades, size, 1, 15, streak=streak, streak_win=win * 60)))
