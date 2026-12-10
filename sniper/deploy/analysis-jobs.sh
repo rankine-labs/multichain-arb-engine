@@ -27,6 +27,8 @@ run() { timeout "$3" nice python3 -I "$1" "$L1" > "$2.tmp" 2>&1 && mv "$2.tmp" "
 if grep -q "reverted" live.log 2>/dev/null; then
   stale paper-out/revert-check.txt 30 deploy/revert-check.py && run deploy/revert-check.py paper-out/revert-check.txt 300
 fi
+# Wallet token moves (USDG/WETH in and out), hourly.
+stale paper-out/wallet-moves.txt 60 deploy/wallet-moves.py && run deploy/wallet-moves.py paper-out/wallet-moves.txt 300
 if [ -f "$L1/paper_trades.jsonl" ]; then
   stale paper-out/rules-backtest.txt 360 deploy/rules-backtest.py && run deploy/rules-backtest.py paper-out/rules-backtest.txt 300
   stale paper-out/live-gap.txt 360 deploy/live-gap.py && run deploy/live-gap.py paper-out/live-gap.txt 600
