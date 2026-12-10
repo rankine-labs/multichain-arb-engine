@@ -55,7 +55,9 @@ def balances():
     usdg = rpc("eth_call", [{"to": USDG, "data": data}, "latest"])
     if eth is None:
         return None
-    return int(eth, 16) / 1e18, (int(weth, 16) / 1e18 if weth else 0.0), (int(usdg, 16) / 1e6 if usdg else 0.0)
+    # None = the node did not answer that call (shown as "?", NOT as 0:
+    # Dec 10 a failed read showed USDG 0.00 and looked like a drain).
+    return int(eth, 16) / 1e18, (int(weth, 16) / 1e18 if weth else None), (int(usdg, 16) / 1e6 if usdg else None)
 
 
 def load(out):
@@ -199,7 +201,8 @@ def main():
             print("  latest: " + fails[-1][:180])
 
     b = balances()
-    print("wallet: " + (f"{b[0]:.4f} ETH | {b[1]:.4f} WETH | {b[2]:.2f} USDG" if b else "public node did not answer"))
+    show = lambda v, f: "?" if v is None else format(v, f)  # noqa: E731
+    print("wallet: " + (f"{b[0]:.4f} ETH | {show(b[1], '.4f')} WETH | {show(b[2], '.2f')} USDG" if b else "public node did not answer"))
 
     # Last live records (newest last), so problems can be read from GitHub.
     rows = []

@@ -48,6 +48,12 @@ def topic(a):
 
 def main():
     head = int(rpc("eth_blockNumber", []), 16)
+    data = "0x70a08231" + WALLET[2:].rjust(64, "0")
+    bals = []
+    for tok, (sym, dec) in TOKENS.items():
+        v = rpc("eth_call", [{"to": tok, "data": data}, "latest"])
+        bals.append(f"{int(v, 16) / 10 ** dec:.4f} {sym}" if v and v != "0x" else f"? {sym}")
+    print("balances now (retried reads): " + " | ".join(bals))
     print(f"wallet moves: USDG/WETH transfers in the last ~38 h (head {head})")
     for tok, (sym, dec) in TOKENS.items():
         for direction, topics in (("OUT", [TRANSFER, topic(WALLET)]), ("IN", [TRANSFER, None, topic(WALLET)])):
