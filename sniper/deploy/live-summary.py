@@ -197,6 +197,13 @@ def main():
         try:
             age_min = (time.time() - os.path.getmtime(pt)) / 60
             print(f"paper twin: last trade written {age_min:.0f} min ago")
+            if age_min > 180 and os.path.exists("live.log"):
+                # Stalled: show the newest log lines (web addresses blanked).
+                import re
+                tail = open("live.log", errors="replace").readlines()[-14:]
+                print("  newest live.log lines:")
+                for ln in tail:
+                    print("   " + re.sub(r"(https?|wss?)://\S+", "<url>", ln.rstrip())[:190])
         except OSError:
             pass
     # Why live buys failed (live.log "LIVE: buy <token> not done (<why>)").
