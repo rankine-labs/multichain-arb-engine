@@ -1,0 +1,5 @@
+source_commit=36ecd5e170a205597719d30a5e29705f31f212bb
+source_ref=sniper/phase1-leadtime-probe
+sniper_tree=0e78ce9bf1161126befad9c0aac0a9e8ec781c71
+built_at=2026-12-11T14:57:44Z
+workflow_run=https://github.com/rankine-labs/multichain-arb-engine/actions/runs/48807517033
