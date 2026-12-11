@@ -191,6 +191,14 @@ def main():
     print("\nproblems in recent log: " + (", ".join(f"{k} x{v}" for k, v in probs.items()) or "none"))
     if last_halt:
         print("last halt line: " + last_halt[:200])
+    # Is the paper twin still trading? Age of its last closed trade.
+    pt = os.path.join(out, "paper_trades.jsonl")
+    if os.path.exists(pt):
+        try:
+            age_min = (time.time() - os.path.getmtime(pt)) / 60
+            print(f"paper twin: last trade written {age_min:.0f} min ago")
+        except OSError:
+            pass
     # Why live buys failed (live.log "LIVE: buy <token> not done (<why>)").
     if os.path.exists("live.log"):
         fails = [l.strip() for l in open("live.log", errors="replace").readlines()[-20000:] if l.startswith("LIVE: buy ") and " not done (" in l]
